@@ -14,6 +14,8 @@ const paths: Record<string, string> = {
   arrow: 'M4 12h16M14 6l6 6-6 6',
   back: 'M20 12H4M10 6l-6 6 6 6',
   play: 'M8 5l12 7-12 7z',
+  'play-next': 'M5 3l16 9-5 3M5 3v18l3-1.7M11 15v7M7.5 18.5h7',
+  download: 'M12 3v12M7 10l5 5 5-5M4 16v5h16v-5',
   pause:'M8 5v14M16 5v14',
   sequence:'M4 5h16M16 2l4 3-4 3M4 12h12M4 19h12',
   shuffle:'M3 5h3l12 14h3M17 15l4 4-4 3M3 19h3l4-5M13 10l5-5h3M17 2l4 3-4 3',

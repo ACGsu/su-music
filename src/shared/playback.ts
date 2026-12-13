@@ -1,6 +1,8 @@
 import type { Track } from './contracts.ts'
 import type { CandidateId, SourceCandidate, TrackReference } from './music.ts'
 import { validateCandidateId, validateTrackReference } from './music.ts'
+import type { AudioQuality } from './audio-quality.ts'
+import { validateAudioQuality } from './audio-quality.ts'
 
 export type PlaybackMode='sequence'|'shuffle'|'repeat_one'
 export type PlaybackTarget={kind:'original';reference:TrackReference}|{kind:'candidate';candidate:CandidateId}|{kind:'local';localId:string}
@@ -16,6 +18,7 @@ export interface PlayerState {
   phase:PlayerPhase;queue:QueueEntry[];currentId:string|null;mode:PlaybackMode;now:PlaybackNow|null
   media:{id:string;url:string}|null;desiredPlaying:boolean;positionMs:number;durationMs:number|null;seekToMs:number;seekSerial:number
   reason:string|null;retryAt:number|null;skipped:{queueId:string;title:string;reason:string}[];historyRevision:number
+  selectedQuality:AudioQuality;qualityWarning:string|null
 }
 export interface MediaEvent {id:string;type:'metadata'|'playing'|'paused'|'progress'|'ended'|'error'|'waiting'|'seeking';positionMs:number;durationMs:number|null;code?:number}
 export interface LocalTrack {id:string;name:string;format:string;durationMs:number|null;bitrateKbps:number|null;missing:boolean;addedAt:string}
@@ -36,6 +39,7 @@ export type PlayerCommand =
   {type:'play';target:PlaybackTarget}|{type:'play_collection';collectionId:string;position:number;skipUnavailable?:boolean}|
   {type:'enqueue';target:PlaybackTarget;placement:'next'|'end'}|{type:'control';action:'resume'|'pause'|'next'|'previous'|'stop'}|
   {type:'seek';positionMs:number}|{type:'mode';mode:PlaybackMode}|{type:'queue_jump';id:string}|
+  {type:'quality';currentId:string;quality:AudioQuality}|
   {type:'queue_remove';id:string}|{type:'queue_move';id:string;index:number}|
   {type:'choose';reference:TrackReference;candidate:CandidateId;persistence:'once'|'remember'}|
   {type:'restore_original';reference:TrackReference}|{type:'link_local';reference:TrackReference;localId:string}|{type:'retry'}
@@ -54,8 +58,8 @@ export function validatePlaybackTarget(input:unknown):PlaybackTarget{
   throw new Error('INVALID_REQUEST')
 }
 export function validatePlayerCommand(input:unknown):PlayerCommand{
-  const all=plain(input,['type','target','collectionId','position','placement','action','positionMs','mode','id','index','reference','candidate','persistence','localId','skipUnavailable'])
-  const keys:Record<string,string[]>={play:['type','target'],play_collection:['type','collectionId','position'],enqueue:['type','target','placement'],control:['type','action'],seek:['type','positionMs'],mode:['type','mode'],queue_jump:['type','id'],queue_remove:['type','id'],queue_move:['type','id','index'],choose:['type','reference','candidate','persistence'],restore_original:['type','reference'],link_local:['type','reference','localId'],retry:['type']}
+  const all=plain(input,['type','target','collectionId','position','placement','action','positionMs','mode','id','index','reference','candidate','persistence','localId','skipUnavailable','currentId','quality'])
+  const keys:Record<string,string[]>={play:['type','target'],play_collection:['type','collectionId','position'],enqueue:['type','target','placement'],control:['type','action'],seek:['type','positionMs'],mode:['type','mode'],quality:['type','currentId','quality'],queue_jump:['type','id'],queue_remove:['type','id'],queue_move:['type','id','index'],choose:['type','reference','candidate','persistence'],restore_original:['type','reference'],link_local:['type','reference','localId'],retry:['type']}
   const type=String(all.type),extra=type==='play_collection'&&Object.hasOwn(all,'skipUnavailable')?1:0
   if(!Object.hasOwn(keys,type)||Object.keys(all).length!==keys[type]!.length+extra||Object.keys(all).some(key=>!keys[type]!.includes(key)&&!(extra&&key==='skipUnavailable')))throw new Error('INVALID_REQUEST')
   switch(type){
@@ -65,6 +69,7 @@ export function validatePlayerCommand(input:unknown):PlayerCommand{
     case'control':if(!['resume','pause','next','previous','stop'].includes(String(all.action)))break;return{type,action:all.action as 'resume'|'pause'|'next'|'previous'|'stop'}
     case'seek':if(typeof all.positionMs!=='number'||!Number.isFinite(all.positionMs)||all.positionMs<0||all.positionMs>86400000)break;return{type,positionMs:all.positionMs}
     case'mode':if(!['sequence','shuffle','repeat_one'].includes(String(all.mode)))break;return{type,mode:all.mode as PlaybackMode}
+    case'quality':return{type,currentId:id(all.currentId),quality:validateAudioQuality(all.quality)}
     case'queue_jump':case'queue_remove':return{type,id:id(all.id)}
     case'queue_move':if(typeof all.index!=='number'||!Number.isSafeInteger(all.index)||all.index<0||all.index>20000)break;return{type,id:id(all.id),index:all.index}
     case'choose':if(all.persistence!=='once'&&all.persistence!=='remember')break;return{type,reference:validateTrackReference(all.reference),candidate:validateCandidateId(all.candidate),persistence:all.persistence}

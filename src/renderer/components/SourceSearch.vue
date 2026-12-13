@@ -1,14 +1,12 @@
 <script setup lang="ts">
 import { ref, onMounted, onUnmounted, watch } from 'vue'
-import type { OnlineSearchResult, SourceCandidate, TrackReference } from '../../shared/music.ts'
+import type { OnlineSearchResult, SourceCandidate } from '../../shared/music.ts'
 import { GD_ATTRIBUTION } from '../../shared/music.ts'
 import Icon from './Icon.vue'
 import type { PlaybackTarget } from '../../shared/playback.ts'
 
 const props = defineProps<{ request?: { id: number; query: string } | null }>()
 const emit = defineEmits<{
-  original: [reference: TrackReference]
-  candidate: [candidate: SourceCandidate]
   play: [target: PlaybackTarget]
   next: [target: PlaybackTarget]
 }>()
@@ -176,7 +174,7 @@ watch(sentinel, (el) => {
 
     <p v-if="error && !results.length" class="inline-warning" role="alert">{{ error }}</p>
     <p v-else-if="busy" class="source-note" role="status">正在查找并补全候选资料…</p>
-    <p class="source-note">{{ GD_ATTRIBUTION }} · 网易云音源。搜索结果可继续对照版本和检查资源。</p>
+    <p class="source-note">{{ GD_ATTRIBUTION }} · 网易云音源。搜索结果可直接播放或添加到下一首。</p>
     <p v-if="searched && !busy" class="source-note">
       {{ fromCache ? '显示已缓存的搜索记录。' : '已更新搜索记录。' }} {{ metadataWarning || '' }}
     </p>
@@ -198,7 +196,7 @@ watch(sentinel, (el) => {
           <button class="button" @click="emit('play', { kind: 'candidate', candidate: { providerId: item.providerId, sourceId: item.sourceId, trackId: item.trackId } })">
             <Icon name="play" />播放
           </button>
-          <button class="button" @click="emit('candidate', item)">查看候选</button>
+          <button class="button" :aria-label="'下一首播放 '+item.title" data-search-next @click="emit('next', { kind: 'candidate', candidate: { providerId: item.providerId, sourceId: item.sourceId, trackId: item.trackId } })"><Icon name="play-next" />下一首播放</button>
         </div>
       </article>
 

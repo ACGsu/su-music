@@ -3,6 +3,7 @@ import { CHANNELS } from '../shared/contracts.ts'
 import type { AppState, DesktopAPI, Preferences } from '../shared/contracts.ts'
 import type { CandidateId, OnlineSearchRequest, TrackReference } from '../shared/music.ts'
 import type { MediaEvent, PlayerCommand, PlayerState } from '../shared/playback.ts'
+import type { DownloadRequest, DownloadState } from '../shared/download.ts'
 
 const api: DesktopAPI = Object.freeze({
   getState: () => ipcRenderer.invoke(CHANNELS.state),
@@ -44,6 +45,15 @@ const api: DesktopAPI = Object.freeze({
   resetCacheDirectory: () => ipcRenderer.invoke(CHANNELS.resetCache),
   clearAudioCache: () => ipcRenderer.invoke(CHANNELS.clearCache),
   setAudioCacheLimit: (limitBytes: number) => ipcRenderer.invoke(CHANNELS.setCacheLimit, limitBytes),
+  getDownload: () => ipcRenderer.invoke(CHANNELS.download),
+  prepareDownload: (request: DownloadRequest) => ipcRenderer.invoke(CHANNELS.prepareDownload, request),
+  saveDownload: (request: { id: string; confirmed: boolean }) => ipcRenderer.invoke(CHANNELS.saveDownload, request),
+  cancelDownload: (id: string) => ipcRenderer.invoke(CHANNELS.cancelDownload, id),
+  onDownloadChanged: (callback: (state: DownloadState) => void) => {
+    const listener = (_event: unknown, state: DownloadState): void => callback(state)
+    ipcRenderer.on(CHANNELS.downloadChanged, listener)
+    return () => ipcRenderer.removeListener(CHANNELS.downloadChanged, listener)
+  },
   checkUpdate: () => ipcRenderer.invoke(CHANNELS.checkUpdate),
   applyUpdate: () => ipcRenderer.invoke(CHANNELS.applyUpdate),
   onPlayerChanged: (callback: (state: PlayerState) => void) => {

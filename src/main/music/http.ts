@@ -22,9 +22,9 @@ export class PublicHttpClient {
   private request: FetchFunction
   private timeoutMs: number
   constructor(request: FetchFunction = fetch, timeoutMs = 12_000) { this.request = request; this.timeoutMs = timeoutMs }
-  async response(address: string, scope: HttpScope, headers: Record<string, string> = {}): Promise<Response> {
+  async response(address: string, scope: HttpScope, headers: Record<string, string> = {}, externalSignal?: AbortSignal): Promise<Response> {
     let url = checkedPublicUrl(address, scope)
-    const signal = AbortSignal.timeout(this.timeoutMs)
+    const signal = externalSignal ?? AbortSignal.timeout(this.timeoutMs)
     try {
       for (let hop = 0; hop <= 5; hop++) {
         const response = await this.request(url, { credentials: 'omit', redirect: 'manual', signal,

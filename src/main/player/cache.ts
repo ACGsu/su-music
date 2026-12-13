@@ -5,6 +5,8 @@ import type {AudioCacheState} from '../../shared/playback.ts'
 import {AUDIO_CACHE_DEFAULT_BYTES,AUDIO_CACHE_MIN_BYTES,validateAudioCacheLimit} from '../../shared/playback.ts'
 import type {MusicDatabase} from '../database.ts'
 import {inspectAudioHeader} from '../music/audio.ts'
+import type {AudioQuality} from '../../shared/audio-quality.ts'
+import {inferAudioQuality} from '../../shared/audio-quality.ts'
 
 const MAX_TRACK=AUDIO_CACHE_MIN_BYTES
 const MARKER='.su-music-cache.json',MARKER_VALUE='su-music-audio-cache-v1'
@@ -89,8 +91,8 @@ export class SongCache {
       }catch{}
     }return result
   }
-  lookup(identity:string):CachedAudio|null{
-    const found=this.entries().filter(item=>item.identity===identity).sort((a,b)=>(b.bitrate??0)-(a.bitrate??0)||b.lastAccess-a.lastAccess)[0]
+  lookup(identity:string,quality?:AudioQuality):CachedAudio|null{
+    const found=this.entries().filter(item=>item.identity===identity&&(quality===undefined||inferAudioQuality(item)===quality)).sort((a,b)=>(b.bitrate??0)-(a.bitrate??0)||b.lastAccess-a.lastAccess)[0]
     if(!found)return null
     found.lastAccess=Date.now()
     try{this.saveMetadata(found)}catch{}
@@ -199,7 +201,8 @@ export class CacheWriter {
       const header=Buffer.alloc(Math.min(this.total,65536));fs.readSync(this.fd,header,0,header.length,0)
       const audio=inspectAudioHeader(header);if(!audio.format){this.abort();return}
       fs.fsyncSync(this.fd);fs.closeSync(this.fd);this.fd=null
-      const key=this.filename.split(path.sep).at(-1)!.slice(0,64),filename=path.join(path.dirname(this.filename),key+'.audio')
+      const actual=inferAudioQuality({...this.metadata,format:audio.format,verifiedBitrate:audio.bitrateKbps})
+      const key=createHash('sha256').update(this.metadata.identity+'\n'+(actual??this.metadata.qualityCode??this.metadata.bitrate??'unknown')).digest('hex'),filename=path.join(path.dirname(this.filename),key+'.audio')
       fs.renameSync(this.filename,filename);const stat=fs.statSync(filename)
       this.completed({...this.metadata,key,filename,size:stat.size,mtime:stat.mtimeMs,mime:this.mime,format:audio.format,verifiedBitrate:audio.bitrateKbps,lastAccess:Date.now()})
       this.finished=true;this.released(this)

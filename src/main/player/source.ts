@@ -12,9 +12,11 @@ import {candidateVersion} from '../music/catalog.ts'
 import {PlayerError} from './errors.ts'
 import {SourceError} from '../music/errors.ts'
 import {publicTrack,withoutAudioExtension} from '../../shared/track-name.ts'
+import type {AudioQuality} from '../../shared/audio-quality.ts'
+import {inferAudioQuality} from '../../shared/audio-quality.ts'
 
 export interface ResolvedPlayback {now:PlaybackNow;stream:StreamSource}
-export interface ResolveOptions {attempts:PlaybackAttempts;force?:boolean;recovery?:boolean;override?:SourceCandidate;isCurrent?:()=>boolean}
+export interface ResolveOptions {attempts:PlaybackAttempts;quality?:AudioQuality;force?:boolean;recovery?:boolean;override?:SourceCandidate;isCurrent?:()=>boolean}
 const publicOriginal=(value:Track):Track=>publicTrack({position:value.position,title:value.title,filename:value.filename,artist:value.artist,album:value.album,durationMs:value.durationMs,version:value.version})
 export class PlaybackSources {
   private db:MusicDatabase
@@ -104,10 +106,12 @@ export class PlaybackSources {
         now:{title:local.name,artist:null,album:null,version:null,expectedDurationMs:local.durationMs,reference,original,collectionName,candidate:null,localId,binding:reference?'local':'direct',source:'本地文件',localStamp:local.size+':'+local.mtime,format:local.format,returnedBitrateKbps:null,verifiedBitrateKbps:local.bitrateKbps,qualityCode:null,fromCache:false}}
     }
     if(!candidate)throw new PlayerError('MEDIA_UNAVAILABLE')
-    const identity=candidateKey(candidate),cached=options.force||options.recovery?null:this.cache.lookup(identity)
+    const identity=candidateKey(candidate),cached=options.force||options.recovery?null:this.cache.lookup(identity,options.quality??320)
     const now:PlaybackNow={title:candidate.title,artist:candidate.artists.join('、')||null,album:candidate.album,version:candidateVersion(candidate.title),expectedDurationMs:candidate.durationMs,reference,original,collectionName,candidate,localId:null,binding,source:'GD 音乐台 · 网易云',format:null,returnedBitrateKbps:null,verifiedBitrateKbps:null,qualityCode:null,fromCache:Boolean(cached)}
     if(cached)return{now:{...now,format:cached.format,returnedBitrateKbps:cached.bitrate,verifiedBitrateKbps:cached.verifiedBitrate??null,qualityCode:cached.qualityCode},stream:{kind:'file',filename:cached.filename,size:cached.size,mtime:cached.mtime,mime:cached.mime,cacheIdentity:identity}}
-    const address=await this.adapter.resolvePlayback(candidate,{attempts:options.attempts,force:options.force||options.recovery,lowQuality:options.recovery})
+    const address=await this.adapter.resolvePlayback(candidate,{attempts:options.attempts,quality:options.quality??320,recovery:options.recovery,force:options.force||options.recovery})
+    const actual=inferAudioQuality({qualityCode:address.qualityCode,bitrate:address.bitrate}),fallbackCache=options.force||options.recovery||actual===null?null:this.cache.lookup(identity,actual)
+    if(fallbackCache)return{now:{...now,fromCache:true,format:fallbackCache.format,returnedBitrateKbps:fallbackCache.bitrate,verifiedBitrateKbps:fallbackCache.verifiedBitrate??null,qualityCode:fallbackCache.qualityCode},stream:{kind:'file',filename:fallbackCache.filename,size:fallbackCache.size,mtime:fallbackCache.mtime,mime:fallbackCache.mime,cacheIdentity:identity}}
     return{now:{...now,returnedBitrateKbps:address.bitrate,qualityCode:address.qualityCode},stream:{kind:'remote',url:address.url,cacheMetadata:{identity,format:null,bitrate:address.bitrate,qualityCode:address.qualityCode,durationMs:candidate.durationMs}}}
   }
   invalidate(candidate:SourceCandidate|null):void{if(candidate)this.cache.invalidate(candidateKey(candidate))}

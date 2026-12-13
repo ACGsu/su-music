@@ -10,6 +10,8 @@ import { normalizedText } from './matching.ts'
 import { withoutAudioExtension, catalogTitle } from '../../shared/track-name.ts'
 import type { TrackLyrics } from '../../shared/metadata.ts'
 import { parseNeteaseLyrics } from './lyrics.ts'
+import type { AudioQuality } from '../../shared/audio-quality.ts'
+import { inferAudioQuality, qualityAtLeast, qualityFallbacks } from '../../shared/audio-quality.ts'
 
 export interface SourceCache {
   getSourceCache<T>(kind: string, key: string): T | null
@@ -325,12 +327,15 @@ export class GdNeteaseAdapter {
     return result
   }
 
-  async resolvePlayback(candidate: CandidateId, options: { force?: boolean; lowQuality?: boolean; maxAttempts?: number; attempts?: PlaybackAttempts } = {}): Promise<{ url: string; bitrate: number | null; qualityCode: number | null; size: number | null; attempts: number }> {
-    const key = candidateKey(candidate), cached = options.force ? null : this.addresses.get(key)
+  async resolvePlayback(candidate: CandidateId, options: { quality?: AudioQuality; recovery?: boolean; force?: boolean; lowQuality?: boolean; maxAttempts?: number; attempts?: PlaybackAttempts } = {}): Promise<{ url: string; bitrate: number | null; qualityCode: number | null; size: number | null; attempts: number }> {
+    const requested = options.quality ?? (options.lowQuality ? 128 : 320)
+    const key = candidateKey(candidate) + ':' + requested, cached = options.force ? null : this.addresses.get(key)
     if (cached && cached.at + 120000 > Date.now()) return { ...cached.value, attempts: 0 }
-    const budget = options.attempts ?? { used: 0, limit: Math.min(2, options.maxAttempts ?? 2) }, before = budget.used
+    let qualities: readonly AudioQuality[] = options.quality !== undefined ? qualityFallbacks(requested) : options.lowQuality ? [128] as const : [320, 128] as const
+    const budget = options.attempts ?? { used: 0, limit: Math.min(qualities.length, options.maxAttempts ?? qualities.length) }
+    if (options.recovery) { budget.used = Math.max(1, budget.used); qualities = qualities.slice(budget.used) }
+    const before = budget.used
     let last: unknown
-    const qualities = options.lowQuality ? [128] : [320, 128]
     for (const bitrate of qualities) {
       if (budget.used >= budget.limit) break
       try {
@@ -338,6 +343,8 @@ export class GdNeteaseAdapter {
         url.search = new URLSearchParams({ types: 'url', source: 'netease', id: candidate.trackId, br: String(bitrate) }).toString()
         const body = await this.json(url.href, 'gd', () => budget.used++)
         const value = parseGdResource(body)
+        const actual = inferAudioQuality({ qualityCode: value.qualityCode, bitrate: value.bitrate })
+        if (actual !== null && actual !== requested && !qualityAtLeast(actual, bitrate)) { last = new SourceError('RESOURCE_UNAVAILABLE'); continue }
         const now = Date.now()
         for (const [id, row] of this.addresses) if (row.at + 120000 <= now) this.addresses.delete(id)
         if (this.addresses.size >= 100) this.addresses.delete(this.addresses.keys().next().value!)

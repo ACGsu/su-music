@@ -15,7 +15,7 @@ export async function verifyDesktopSecurity(window: BrowserWindow, root: string)
     'connectNetease','refreshNetease','cancelNeteaseSync','logoutNetease','switchAccount',
     'getSearchHistory','addSearchHistory','removeSearchHistory','clearSearchHistory',
     'setPinned','getPlayer','playerCommand','reportMediaEvent','getPlaybackLibrary','locateCurrentTrack','getTrackArtwork','getCurrentTrackMetadata','importLocal','removeLocal',
-    'clearHistory','playHistory','enqueueHistory','chooseCacheDirectory','resetCacheDirectory','clearAudioCache','setAudioCacheLimit','checkUpdate','applyUpdate','onPlayerChanged'
+    'clearHistory','playHistory','enqueueHistory','chooseCacheDirectory','resetCacheDirectory','clearAudioCache','setAudioCacheLimit','getDownload','prepareDownload','saveDownload','cancelDownload','onDownloadChanged','checkUpdate','applyUpdate','onPlayerChanged'
   ].sort())
   for (const command of [
     'window.suMusic.setPreferences({filename:"C:/outside-workspace",token:"synthetic"})',
@@ -29,6 +29,10 @@ export async function verifyDesktopSecurity(window: BrowserWindow, root: string)
     'window.suMusic.getCurrentTrackMetadata("../private")',
     'window.suMusic.setAudioCacheLimit(511*1024*1024)',
     'window.suMusic.setAudioCacheLimit(21*1024*1024*1024)'
+    ,'window.suMusic.prepareDownload({currentId:"one",quality:320,url:"https://127.0.0.1/private"})'
+    ,'window.suMusic.saveDownload({id:"one",confirmed:true,filename:"C:/private"})'
+    ,'window.suMusic.cancelDownload("../private")'
+    ,'window.suMusic.playerCommand({type:"quality",currentId:"one",quality:500})'
   ]) assert.equal((await evaluate<{ok: boolean}>(command)).ok, false)
   const marker = path.join(root, 'outside-renderer-marker.txt')
   fs.writeFileSync(marker, 'synthetic-private-file')

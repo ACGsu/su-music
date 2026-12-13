@@ -38,6 +38,8 @@ import {p4MockFetch,p4MockHttp,P4Transport,runP4Smoke,seedP4Smoke} from './layou
 import { UpdateError, UpdateService, updateMessage, type Distribution } from './update.ts'
 import { BackgroundPlayback } from './background.ts'
 import { metadataSmokeResponse } from './metadata-smoke.ts'
+import { AudioDownloadService } from './player/download.ts'
+import { validateDownloadId, validateDownloadRequest, validateDownloadSave } from '../shared/download.ts'
 
 protocol.registerSchemesAsPrivileged([{ scheme: 'su-music', privileges: { standard: true, secure: true, supportFetchAPI: true, stream:true } }])
 app.setName('Su Music')
@@ -88,6 +90,7 @@ let audioCache:SongCache|null=null,mediaRegistry:MediaRegistry|null=null,playbac
 let coverRefresh:Promise<void>|null=null,lastCoverSync:string|null=null,lastNeteaseCoverSync:string|null=null
 let updater:UpdateService|null=null
 let background:BackgroundPlayback|null=null
+let downloads:AudioDownloadService|null=null
 let expectedURL = APP_URL
 const singleInstance=smoke||p2Live||app.requestSingleInstanceLock()
 if(!singleInstance)app.quit()
@@ -95,6 +98,7 @@ app.on('second-instance',()=>background?.showWindow())
 function requestQuit():void { background?.prepareQuit(); app.quit() }
 function shutdown():void {
   background?.close()
+  downloads?.close();downloads=null
   trackMetadata?.close();trackMetadata=null
   player?.close();player=null;mediaRegistry?.close();mediaRegistry=null;audioCache?.close();audioCache=null;account?.close();account=null
   log?.event('shutdown');log=null;budget?.close();budget=null;database?.close();database=null;music=null
@@ -163,6 +167,10 @@ function registerIPC(target: BrowserWindow): void {
     return args[1] === true
   }
   const handlers = {
+    [CHANNELS.download]: (...args: unknown[]) => { if (args.length) throw new Error('INVALID_REQUEST'); downloads!.accountChanged(); return downloads!.snapshot() },
+    [CHANNELS.prepareDownload]: (...args: unknown[]) => { if (args.length !== 1) throw new Error('INVALID_REQUEST'); return downloads!.prepare(validateDownloadRequest(args[0])) },
+    [CHANNELS.saveDownload]: (...args: unknown[]) => { if (args.length !== 1) throw new Error('INVALID_REQUEST'); const value = validateDownloadSave(args[0]); return downloads!.save(value.id, value.confirmed) },
+    [CHANNELS.cancelDownload]: (...args: unknown[]) => { if (args.length !== 1) throw new Error('INVALID_REQUEST'); return downloads!.cancel(validateDownloadId(args[0])) },
     [CHANNELS.trackArtwork]: async (...args: unknown[]) => {
       if (args.length !== 1) throw new Error('INVALID_REQUEST')
       const reference = validateTrackReference(args[0]), accountKey = database!.currentAccountKey()
@@ -316,7 +324,20 @@ app.whenReady().then(async () => {
   audioCache=new SongCache(database,app.getPath('userData'))
   mediaRegistry=new MediaRegistry(p3Smoke?p3MockAudio(path.dirname(app.getPath('userData'))):liveFetch,audioCache)
   playbackSources=new PlaybackSources(database,music,adapter,audioCache)
-  player=new PlayerController(database,playbackSources,mediaRegistry,value=>{background?.refreshMenu(value);if(window&&!window.isDestroyed())window.webContents.send(CHANNELS.playerChanged,value)})
+  player=new PlayerController(database,playbackSources,mediaRegistry,value=>{downloads?.accountChanged();background?.refreshMenu(value);if(window&&!window.isDestroyed())window.webContents.send(CHANNELS.playerChanged,value)})
+  downloads=new AudioDownloadService({
+    player:()=>player!.snapshot(),account:()=>database!.currentAccountKey(),adapter,cache:audioCache,http:new PublicHttpClient(p3Smoke?p3MockAudio(smokeRoot):liveFetch),
+    choosePath:async(filename,format)=>{
+      if(p4Smoke){const directory=path.join(smokeRoot,'downloads');fs.mkdirSync(directory,{recursive:true});return path.join(directory,filename)}
+      const result=await dialog.showSaveDialog(window!,{title:'保存歌曲',defaultPath:path.join(app.getPath('downloads'),filename),filters:[{name:format+' 音频',extensions:[format.toLowerCase()]}],properties:['showOverwriteConfirmation']})
+      return result.canceled?null:result.filePath??null
+    },
+    changed:value=>{if(window&&!window.isDestroyed())window.webContents.send(CHANNELS.downloadChanged,value)}
+  })
+  downloads.setLocalResolver(id=>{
+    const local=database!.getLocal(id);if(!local||local.missing)throw new PlayerError('LOCAL_FILE_MISSING')
+    return{kind:'file',filename:local.filename,size:local.size,mtime:local.mtime}
+  })
   background=new BackgroundPlayback({
     window:()=>window,player:()=>player?.snapshot()??null,
     createTray:()=>{const icon=nativeImage.createFromPath(path.join(app.getAppPath(),'build','icon.ico'));if(icon.isEmpty())throw new Error('TRAY_UNAVAILABLE');return new Tray(icon)},

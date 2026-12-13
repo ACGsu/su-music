@@ -163,9 +163,12 @@ export async function runP1Smoke(window: BrowserWindow, db: MusicDatabase, phase
     report.partialResourceStatusSeparatedFromPlayback=true;await capture('night-resource')
     await click('[data-nav="search"]');await input('[data-song-query]','Carefree');await click('[data-song-search]')
     await wait('document.querySelectorAll("[data-online-result]").length === 1');await capture('night-search')
-    await click('[data-online-result] .playback-actions .button:last-child');await wait('document.querySelector("[data-version-panel]")?.textContent.includes("Carefree")')
-    assert.equal(await evaluate<boolean>('Boolean(document.querySelector("[data-version-panel] [role=status]"))'),false)
-    report.onlineSearchAndCandidatePanelVerified=true
+    assert.equal(await evaluate<boolean>('Boolean(document.querySelector("[data-version-panel]"))'),false)
+    assert.equal(await evaluate<number>('document.querySelectorAll("[data-online-result] .playback-actions button").length'),2)
+    await click('[data-search-next]')
+    const queued=await evaluate<{ok:boolean;value:{queue:{title:string}[];currentId:string|null;desiredPlaying:boolean}}>('window.suMusic.getPlayer()')
+    assert(queued.ok);assert.equal(queued.value.queue.at(-1)?.title,'Carefree');assert.equal(queued.value.currentId,null);assert.equal(queued.value.desiredPlaying,false)
+    report.onlineSearchNextButtonAndEmptyQueueVerified=true
     const topSearch=async(query:string):Promise<void>=>{
       await click('[data-search-shortcut]');await input('[data-search-flyout-input]',query)
       await evaluate('document.querySelector("[data-search-flyout-input]").dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",bubbles:true}))');await delay(80)

@@ -2,6 +2,9 @@ import type { CandidateId, MatchResult, MatchStatus, OnlineSearchRequest, Online
 import type { AccountState } from './account.ts'
 import type { PlayerState, PlayerCommand, MediaEvent, PlaybackLibrary, LocalTrack, AudioCacheState, CurrentTrackLocation } from './playback.ts'
 import type { CurrentTrackMetadata, TrackArtwork } from './metadata.ts'
+import type { AudioQuality } from './audio-quality.ts'
+import { DEFAULT_AUDIO_QUALITY, AUDIO_QUALITIES } from './audio-quality.ts'
+import type { DownloadRequest, DownloadState } from './download.ts'
 
 export const CHANNELS = Object.freeze({
   state: 'su:state', preferences: 'su:preferences', collection: 'su:collection', notices: 'su:notices', changed: 'su:changed',
@@ -14,6 +17,7 @@ export const CHANNELS = Object.freeze({
   importLocal: 'su:import-local', removeLocal: 'su:remove-local', clearHistory: 'su:clear-history', playHistory: 'su:play-history', enqueueHistory: 'su:enqueue-history',
   locateCurrentTrack: 'su:locate-current-track', setCacheLimit: 'su:set-cache-limit',
   trackArtwork: 'su:track-artwork', currentTrackMetadata: 'su:current-track-metadata',
+  download: 'su:download', prepareDownload: 'su:prepare-download', saveDownload: 'su:save-download', cancelDownload: 'su:cancel-download', downloadChanged: 'su:download-changed',
   chooseCache: 'su:choose-cache', resetCache: 'su:reset-cache', clearCache: 'su:clear-cache', checkUpdate: 'su:check-update', applyUpdate: 'su:apply-update'
 })
 export const PAGES = ['library', 'search', 'history', 'review', 'local', 'settings', 'now'] as const
@@ -29,8 +33,9 @@ export interface Preferences {
   currentPage: Page
   volume: number
   backgroundPlayback: boolean
+  defaultPlaybackQuality: AudioQuality
 }
-export const DEFAULT_PREFERENCES: Readonly<Preferences> = Object.freeze({ theme: 'system', density: 'comfortable', libraryView: 'grid', librarySort: 'recent', currentPage: 'library', volume: 70, backgroundPlayback: false })
+export const DEFAULT_PREFERENCES: Readonly<Preferences> = Object.freeze({ theme: 'system', density: 'comfortable', libraryView: 'grid', librarySort: 'recent', currentPage: 'library', volume: 70, backgroundPlayback: false, defaultPlaybackQuality: DEFAULT_AUDIO_QUALITY })
 export interface Collection {
   id: string
   name: string
@@ -117,6 +122,11 @@ export interface DesktopAPI {
   resetCacheDirectory(): Promise<Result<AudioCacheState>>
   clearAudioCache(): Promise<Result<AudioCacheState>>
   setAudioCacheLimit(limitBytes: number): Promise<Result<AudioCacheState>>
+  getDownload(): Promise<Result<DownloadState | null>>
+  prepareDownload(request: DownloadRequest): Promise<Result<DownloadState>>
+  saveDownload(request: { id: string; confirmed: boolean }): Promise<Result<DownloadState>>
+  cancelDownload(id: string): Promise<Result<DownloadState>>
+  onDownloadChanged(callback: (state: DownloadState) => void): () => void
   checkUpdate(): Promise<Result<UpdateInfo>>
   applyUpdate(): Promise<Result<UpdateInfo>>
   onPlayerChanged(callback: (state: PlayerState) => void): () => void
@@ -134,10 +144,11 @@ export function validatePreferencesPatch(input: unknown): Partial<Preferences> {
     librarySort: value => ['recent', 'name', 'count'].includes(String(value)),
     currentPage: value => PAGES.includes(value as Page),
     volume: value => typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 100,
-    backgroundPlayback: value => typeof value === 'boolean'
+    backgroundPlayback: value => typeof value === 'boolean',
+    defaultPlaybackQuality: value => typeof value === 'number' && AUDIO_QUALITIES.includes(value as AudioQuality)
   }
   for (const [key, value] of Object.entries(values)) {
-    if (!Object.hasOwn(rules, key) || (!['volume', 'backgroundPlayback'].includes(key) && typeof value !== 'string') || !rules[key]!(value)) throw new Error('INVALID_PREFERENCES')
+    if (!Object.hasOwn(rules, key) || (!['volume', 'backgroundPlayback', 'defaultPlaybackQuality'].includes(key) && typeof value !== 'string') || !rules[key]!(value)) throw new Error('INVALID_PREFERENCES')
   }
   if (Object.keys(values).length > Object.keys(rules).length) throw new Error('INVALID_PREFERENCES')
   return values as Partial<Preferences>

@@ -10,8 +10,10 @@ import {PlayerError,playerMessage} from './errors.ts'
 import {SourceError} from '../music/errors.ts'
 import {validatePlaybackTarget} from '../../shared/playback.ts'
 import {validateCandidateId} from '../../shared/music.ts'
+import type {AudioQuality} from '../../shared/audio-quality.ts'
+import {inferAudioQuality,qualityWarning,qualityFallbacks} from '../../shared/audio-quality.ts'
 
-export function emptyPlayer():PlayerState{return{phase:'idle',queue:[],currentId:null,mode:'sequence',now:null,media:null,desiredPlaying:false,positionMs:0,durationMs:null,seekToMs:0,seekSerial:0,reason:null,retryAt:null,skipped:[],historyRevision:0}}
+export function emptyPlayer():PlayerState{return{phase:'idle',queue:[],currentId:null,mode:'sequence',now:null,media:null,desiredPlaying:false,positionMs:0,durationMs:null,seekToMs:0,seekSerial:0,reason:null,retryAt:null,skipped:[],historyRevision:0,selectedQuality:320,qualityWarning:null}}
 const DEFAULT_STALE_PAUSE_MS=10*60*1000
 const sameReference=(a:PlaybackTarget,b:PlaybackTarget):boolean=>a.kind==='original'&&b.kind==='original'&&a.reference.collectionId===b.reference.collectionId&&a.reference.position===b.reference.position
 
@@ -54,6 +56,7 @@ export class PlayerController {
   private automatic=false
   private pass=new Set<string>()
   private overrides=new Map<string,SourceCandidate>()
+  private qualities=new Map<string,AudioQuality>()
   private signatures=new Map<string,string|null>()
   private historyContext=new Map<string,PlaybackNow>()
   private shuffleVisited=new Set<string>()
@@ -76,6 +79,7 @@ export class PlayerController {
     options:{now?:()=>number;random?:()=>number;stallMs?:number;stalePauseMs?:number}={}){
     this.db=db;this.sources=sources;this.media=media;this.changed=changed;this.options=options
     this.accountKey=db.currentAccountKey()
+    this.state.selectedQuality=db.getPreferences().defaultPlaybackQuality
     const mode=db.getSetting<unknown>('playback-mode','sequence');if(['sequence','shuffle','repeat_one'].includes(String(mode)))this.state.mode=mode as PlayerState['mode']
     this.restoreSession()
   }
@@ -228,7 +232,11 @@ export class PlayerController {
     const preferred=now?.reference?.collectionId===collectionId?now.reference.position:undefined
     return{currentId:current.id,position:this.db.findPlaybackPosition(collectionId,identity,preferred)}
   }
-  private emit():void{this.changed(this.snapshot())}
+  private emit():void{
+    const now=this.state.now
+    this.state.qualityWarning=now?.candidate?qualityWarning(this.state.selectedQuality,inferAudioQuality({format:now.format,qualityCode:now.qualityCode,bitrate:now.returnedBitrateKbps,verifiedBitrate:now.verifiedBitrateKbps})):null
+    this.changed(this.snapshot())
+  }
   private clearTimer():void{if(this.timer)clearTimeout(this.timer);this.timer=null}
   private release():void{this.clearTimer();this.pausedAt=null;if(this.state.media)this.media.revoke(this.state.media.id);this.state.media=null}
   private current():QueueEntry|null{return this.state.queue.find(item=>item.id===this.state.currentId)??null}
@@ -259,7 +267,8 @@ export class PlayerController {
   accountChanged():void{
     const key=this.db.currentAccountKey();if(key===this.accountKey)return
     this.flushHistory();this.saveSession();this.generation++;this.release();const mode=this.state.mode,revision=this.state.historyRevision+1
-    this.state={...emptyPlayer(),mode,historyRevision:revision};this.accountKey=key
+    this.state={...emptyPlayer(),mode,historyRevision:revision,selectedQuality:this.db.getPreferences().defaultPlaybackQuality};this.accountKey=key
+    this.qualities.clear()
     this.overrides.clear();this.signatures.clear();this.historyContext.clear();this.shuffleVisited.clear();this.navigation=[];this.navigationIndex=-1;this.history=null
     this.restoreSession()
     this.emit()
@@ -282,6 +291,17 @@ export class PlayerController {
       case'control':this.control(command.action);break
       case'seek':this.seek(command.positionMs);break
       case'mode':this.state.mode=command.mode;this.db.setSetting('playback-mode',command.mode);this.shuffleVisited.clear();this.emit();break
+      case'quality':{
+        const current=this.current()
+        if(!current||current.id!==command.currentId)throw new PlayerError('TRACK_CHANGED')
+        if(this.state.now?.localId||current.target.kind==='local')throw new PlayerError('LOCAL_QUALITY_FIXED')
+        if(this.state.selectedQuality===command.quality&&this.state.media)break
+        this.qualities.set(current.id,command.quality);this.state.selectedQuality=command.quality
+        this.flushHistory();this.release();this.generation++;this.attempts={used:0,limit:qualityFallbacks(command.quality).length};this.rateWaits=0;this.automatic=false
+        this.state.phase='resolving';this.state.reason=null;this.state.retryAt=null;this.state.qualityWarning=null
+        this.lastPosition=this.state.positionMs;this.lastProgressAt=this.clock();this.state.seekToMs=this.state.positionMs;this.state.seekSerial++
+        this.emit();void this.resolveCurrent(false,false);break
+      }
       case'queue_jump':{const entry=this.state.queue.find(item=>item.id===command.id);if(entry)this.begin(entry,false);break}
       case'queue_move':{
         const index=this.state.queue.findIndex(item=>item.id===command.id);if(index<0)break
@@ -290,7 +310,7 @@ export class PlayerController {
       case'queue_remove':{
         const index=this.state.queue.findIndex(item=>item.id===command.id);if(index<0)break
         const wasCurrent=this.state.currentId===command.id,wanted=this.state.desiredPlaying
-        this.state.queue.splice(index,1);this.overrides.delete(command.id);this.signatures.delete(command.id);this.historyContext.delete(command.id)
+        this.state.queue.splice(index,1);this.overrides.delete(command.id);this.signatures.delete(command.id);this.historyContext.delete(command.id);this.qualities.delete(command.id)
         if(wasCurrent){this.flushHistory();this.generation++;this.release();const next=this.state.queue[index]??this.state.queue[0];if(next&&wanted)this.begin(next,true);else{this.state.currentId=null;this.state.now=null;this.state.positionMs=0;this.state.durationMs=null;this.state.desiredPlaying=false;this.state.phase='idle';this.emit()}}
         else this.emit();break
       }
@@ -324,6 +344,7 @@ export class PlayerController {
     this.flushHistory();this.generation++;this.release();this.state.queue=queue;this.navigation=[];this.navigationIndex=-1;this.shuffleVisited.clear();this.state.skipped=[];this.pass.clear()
     const keep=new Set(queue.map(item=>item.id));for(const id of this.overrides.keys())if(!keep.has(id))this.overrides.delete(id);for(const id of this.signatures.keys())if(!keep.has(id))this.signatures.delete(id)
     for(const id of this.historyContext.keys())if(!keep.has(id))this.historyContext.delete(id)
+    for(const id of this.qualities.keys())if(!keep.has(id))this.qualities.delete(id)
     const entry=queue[index];if(entry)this.begin(entry,automatic)
   }
   private control(action:'resume'|'pause'|'next'|'previous'|'stop'):void{
@@ -374,13 +395,14 @@ export class PlayerController {
       this.begin(entry,false,force,false)
       return
     }
-    this.flushHistory();this.release();this.generation++;this.attempts={used:0,limit:2};this.rateWaits=0;this.automatic=false
+    this.flushHistory();this.release();this.generation++;this.attempts={used:0,limit:qualityFallbacks(this.state.selectedQuality).length};this.rateWaits=0;this.automatic=false
     this.pass.clear();this.state.skipped=[];this.lastPosition=this.state.positionMs;this.lastProgressAt=this.clock()
     this.state.currentId=entry.id;this.state.phase='resolving';this.state.desiredPlaying=true;this.state.seekToMs=this.state.positionMs;this.state.seekSerial++;this.state.reason=null;this.state.retryAt=null
     this.emit();void this.resolveCurrent(force,recovery)
   }
   private begin(entry:QueueEntry,automatic:boolean,force=false,recordNavigation=true):void{
-    this.flushHistory();this.release();this.generation++;this.attempts={used:0,limit:2};this.rateWaits=0;this.automatic=automatic
+    this.flushHistory();this.release();this.generation++;this.state.selectedQuality=this.qualities.get(entry.id)??this.db.getPreferences().defaultPlaybackQuality;this.state.qualityWarning=null
+    this.attempts={used:0,limit:qualityFallbacks(this.state.selectedQuality).length};this.rateWaits=0;this.automatic=automatic
     if(!automatic){this.pass.clear();this.state.skipped=[]}
     this.history=null;this.historyStarted=false;this.coverage=[];this.lastPosition=0;this.lastProgressAt=this.clock();this.lastHistorySave=0
     this.state.currentId=entry.id;this.state.now=null;this.state.phase='resolving';this.state.desiredPlaying=true;this.state.positionMs=0;this.state.durationMs=null;this.state.seekToMs=0;this.state.seekSerial++;this.state.reason=null;this.state.retryAt=null
@@ -393,7 +415,7 @@ export class PlayerController {
       const context=this.historyContext.get(entry.id)
       if(context?.localId&&!this.sources.localMatches(context))throw new PlayerError('LOCAL_FILE_MISSING')
       if(entry.target.kind==='original'&&this.signatures.get(entry.id)!==this.db.originalSignature(entry.target.reference))throw new PlayerError('TRACK_CHANGED')
-      const resolved=await this.sources.resolve(entry.target,{attempts:this.attempts,force,recovery,override:this.overrides.get(entry.id),isCurrent:()=>epoch===this.generation})
+      const resolved=await this.sources.resolve(entry.target,{attempts:this.attempts,quality:this.state.selectedQuality,force,recovery,override:this.overrides.get(entry.id),isCurrent:()=>epoch===this.generation})
       if(epoch!==this.generation)return
       if(context)resolved.now={...resolved.now,title:context.title,artist:context.artist,album:context.album,version:context.version,reference:context.reference,original:context.original,collectionName:context.collectionName,binding:context.binding,expectedDurationMs:resolved.now.expectedDurationMs??context.observedDurationMs??null}
       const media=this.media.register(resolved.stream)
@@ -430,7 +452,7 @@ export class PlayerController {
       case'metadata':this.state.phase=this.state.desiredPlaying?'loading':'paused';this.saveSession();break
       case'playing':{
         if(!this.state.desiredPlaying)return
-        this.clearTimer();this.pausedAt=null;this.attempts={used:0,limit:2};this.rateWaits=0
+        this.clearTimer();this.pausedAt=null;this.attempts={used:0,limit:qualityFallbacks(this.state.selectedQuality).length};this.rateWaits=0
         this.state.phase='playing';this.state.reason=null;this.pass.clear();this.shuffleVisited.add(this.state.currentId!)
         const current=this.current();if(current?.target.kind==='original')this.db.clearIssue(current.target.reference)
         if(!this.historyStarted&&this.state.now&&current){this.historyStarted=true;this.history={id:randomUUID(),at:new Date(this.clock()).toISOString(),target:structuredClone(current.target),now:structuredClone(this.state.now),playedMs:0,completed:false};this.revision();this.flushHistory()}

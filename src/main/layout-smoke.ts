@@ -50,11 +50,13 @@ export function p4MockFetch(root:string):FetchFunction{
     assert.equal(options?.credentials,'omit');assert(!headers.has('cookie')&&!headers.has('authorization'))
     const metadata=metadataSmokeResponse(url);if(metadata)return metadata
     if(url.hostname==='music-api.gdstudio.xyz'){
+      if(url.searchParams.get('types')==='search')return new Response(JSON.stringify([{id:Number(PLAYABLE.trackId),name:PLAYABLE.title,source:'netease',artist:PLAYABLE.artists,album:PLAYABLE.album}]))
       if(url.searchParams.get('types')!=='url')throw new Error('P4_UNEXPECTED_SEARCH_REQUEST')
       observed.source++;const id=url.searchParams.get('id')
       if(id===BAD.trackId)return new Response(JSON.stringify({url:'',br:-1}))
       if(id!==PLAYABLE.trackId&&id!==ALTERNATIVE.trackId)throw new Error('P4_UNEXPECTED_RESOURCE_ID')
-      return new Response(JSON.stringify({url:'https://m8.music.126.net/p4-'+id+'.wav',br:128}))
+      const requested=Number(url.searchParams.get('br')??320)
+      return new Response(JSON.stringify({url:'https://m8.music.126.net/p4-'+id+'.wav',br:requested===999?320:requested}))
     }
     if(url.hostname==='m8.music.126.net'){
       const id=/^\/p4-(700001|700003)\.wav$/.exec(url.pathname)?.[1];if(!id)throw new Error('P4_UNEXPECTED_AUDIO_ID')
@@ -167,14 +169,15 @@ export async function runP4Smoke(window:BrowserWindow,db:MusicDatabase,player:Pl
       if(queue)return box.right<=queue.getBoundingClientRect().left+1&&!queue.querySelector('[data-track-artwork]');
       const image=document.querySelector('.now-artwork').getBoundingClientRect();return Math.abs(image.width-image.height)<2&&image.top>=content.top&&image.bottom<=content.bottom;
     })()`),'P4_NOW_LYRICS_LAYOUT '+label)
-    const value=await evaluate<{width:number;height:number;dpr:number;outerOverflow:boolean;contentOverflow:boolean;footerVisible:boolean;accent:string;yellowText:boolean}>(`(()=>{
+    const value=await evaluate<{width:number;height:number;dpr:number;outerOverflow:boolean;contentOverflow:boolean;footerVisible:boolean;popupsVisible:boolean;accent:string;yellowText:boolean}>(`(()=>{
       const content=document.querySelector('.content'),footer=document.querySelector('.player'),r=footer.getBoundingClientRect();
-      const controls=Array.from(footer.querySelectorAll('button,input')).filter(e=>!e.disabled);
+      const controls=Array.from(footer.querySelectorAll('button,input')).filter(e=>!e.disabled&&!e.closest('[data-quality-menu]'));
       const inFooter=controls.every(e=>{const a=e.getBoundingClientRect();return a.left>=r.left-1&&a.right<=r.right+1&&a.top>=r.top-1&&a.bottom<=r.bottom+1});
+      const popupsVisible=Array.from(document.querySelectorAll('[data-quality-menu],[data-download-dialog][open]')).every(e=>{const a=e.getBoundingClientRect();return a.left>=-1&&a.right<=innerWidth+1&&a.top>=-1&&a.bottom<=innerHeight+1});
       const accent=getComputedStyle(document.documentElement).getPropertyValue('--accent').trim();
       const yellowText=Array.from(document.querySelectorAll('button')).every(e=>{const s=getComputedStyle(e);return s.backgroundColor!=='rgb(255, 250, 0)'||s.color==='rgb(11, 12, 14)'});
-      return{width:innerWidth,height:innerHeight,dpr:devicePixelRatio,outerOverflow:document.documentElement.scrollWidth>innerWidth+1,contentOverflow:content.scrollWidth>content.clientWidth+1,footerVisible:r.left>=-1&&r.right<=innerWidth+1&&r.bottom<=innerHeight+1&&inFooter,accent,yellowText};})()`)
-    ;(report.scenes as unknown[]).push({label,...value});assert(!value.outerOverflow,'P4_OUTER_OVERFLOW '+label);assert(!value.contentOverflow,'P4_CONTENT_OVERFLOW '+label);assert(value.footerVisible,'P4_FOOTER_CLIPPED '+label);assert(value.yellowText,'P4_ACCENT_TEXT '+label);assert.equal(value.accent.toUpperCase(),'#FFFA00');assert(Math.abs(value.dpr-scale)<0.02,'P4_DEVICE_SCALE')
+      return{width:innerWidth,height:innerHeight,dpr:devicePixelRatio,outerOverflow:document.documentElement.scrollWidth>innerWidth+1,contentOverflow:content.scrollWidth>content.clientWidth+1,footerVisible:r.left>=-1&&r.right<=innerWidth+1&&r.bottom<=innerHeight+1&&inFooter,popupsVisible,accent,yellowText};})()`)
+    ;(report.scenes as unknown[]).push({label,...value});assert(!value.outerOverflow,'P4_OUTER_OVERFLOW '+label);assert(!value.contentOverflow,'P4_CONTENT_OVERFLOW '+label);assert(value.footerVisible,'P4_FOOTER_CLIPPED '+label);assert(value.popupsVisible,'P4_POPUP_CLIPPED '+label);assert(value.yellowText,'P4_ACCENT_TEXT '+label);assert.equal(value.accent.toUpperCase(),'#FFFA00');assert(Math.abs(value.dpr-scale)<0.02,'P4_DEVICE_SCALE')
     assert(await evaluate<boolean>('Array.from(document.querySelectorAll(".progress input,.volume-control input")).every(e=>{const s=getComputedStyle(e),actual=parseFloat(s.getPropertyValue("--range-fill")),expected=Math.max(0,Math.min(100,Number(e.value)/Number(e.max)*100));return Math.abs(actual-expected)<0.1&&s.backgroundImage.includes("rgb(255, 250, 0)")})'),'P4_RANGE_FILL '+label)
     assert(await evaluate<boolean>(`(async()=>{
       const result=await window.suMusic.getState(),account=result.value.account??{};
@@ -332,22 +335,48 @@ export async function runP4Smoke(window:BrowserWindow,db:MusicDatabase,player:Pl
         await layout(theme+'-'+page+'-1280')
       }
       await capture(theme+'-now-playing')
-      await click('[data-queue]');await layout(theme+'-queue-1280');await capture(theme+'-queue');await key('Escape');assert.equal(await evaluate<boolean>('Boolean(document.querySelector(".queue-panel"))'),false)
+      await click('[data-queue]')
+      assert(await evaluate<boolean>('(()=>{const texts=Array.from(document.querySelectorAll("[data-queue-title],[data-queue-subtitle]"));return texts.length>0&&texts.every(e=>{const s=getComputedStyle(e);return s.whiteSpace==="nowrap"&&s.textOverflow==="ellipsis"&&s.overflow==="hidden"&&e.title===e.textContent})})()'))
+      await layout(theme+'-queue-1280');await capture(theme+'-queue');await key('Escape');assert.equal(await evaluate<boolean>('Boolean(document.querySelector(".queue-panel"))'),false)
     }
     report.playingLayoutsAcrossAllPagesAndThemes=true
     await click('[data-nav="library"]');await click('.pinned-item');const exp1=await evaluate<boolean>('Boolean(document.querySelector("[data-inline-actions=\\"3\\"]"))');if(!exp1)await click('[data-track-position="3"]');await click('[data-edit-version]');await wait('Boolean(document.querySelector("[data-version-panel] [data-use-remember]"))')
     await layout('version-panel-1280');await capture('night-version-panel');await key('Escape')
     window.setSize(960,640);await delay(150)
-    for(const theme of ['day','night'] as const){await set({theme});for(const page of ['library','search','history','review','local','settings','now']){await set({currentPage:page});await layout(theme+'-'+page+'-minimum')}await capture(theme+'-minimum')}
+    for(const theme of ['day','night'] as const){
+      await set({theme});for(const page of ['library','search','history','review','local','settings','now']){await set({currentPage:page});await layout(theme+'-'+page+'-minimum')}await capture(theme+'-minimum')
+      await click('[data-player-quality]');await wait('Boolean(document.querySelector("[data-quality-menu]"))');await layout(theme+'-quality-menu-minimum');await capture(theme+'-quality-menu-minimum');await evaluate('document.querySelector("[data-player-quality]").focus()');await key('Escape');await wait('!document.querySelector("[data-quality-menu]")')
+      await click('[data-download]');await wait('Boolean(document.querySelector("[data-download-save]"))');await layout(theme+'-download-minimum');await capture(theme+'-download-minimum');await key('Escape');await wait('!document.querySelector("[data-download-dialog]").open')
+    }
     await click('[data-queue]');await layout('queue-minimum');await key('Escape');await set({currentPage:'library'});const exp2=await evaluate<boolean>('Boolean(document.querySelector("[data-inline-actions=\\"3\\"]"))');if(!exp2)await click('[data-track-position="3"]');await click('[data-edit-version]');await delay(100);await layout('version-minimum');await capture('version-minimum');await key('Escape')
     if(functional){
     await key('k',['control']);await wait('Boolean(document.querySelector("[data-search-flyout]"))');report.searchShortcut=true;await key('Escape');await wait('!document.querySelector("[data-search-flyout]")')
     await click('[data-nav="library"]');await click('.pinned-item');await evaluate('document.querySelector("[data-track-position=\\"1\\"]").focus()');await key('Space');await wait('Boolean(document.querySelector("[data-inline-actions=\\"1\\"]"))');await key('Space');await wait('!document.querySelector("[data-inline-actions=\\"1\\"]")');report.spacePlaybackShortcut=true
     await key('Enter');await wait('document.querySelector("[data-audio]").currentTime>0.15&&!document.querySelector("[data-audio]").paused');assert.notEqual(player.snapshot().media!.id,token);const current=player.snapshot().queue.find(item=>item.id===player.snapshot().currentId)!;assert.equal(current.target.kind,'original');if(current.target.kind==='original')assert.equal(current.target.reference.position,1);report.enterSongRowPlays=true
     await key('Tab');assert.equal(await evaluate<boolean>('document.activeElement instanceof HTMLButtonElement||document.activeElement instanceof HTMLInputElement'),true);report.tabReachesInteractiveControls=true
+    await set({currentPage:'search'});await input('[data-song-query]','功能回归');await click('[data-song-search]');await wait('document.querySelectorAll("[data-online-result]").length===1')
+    assert.equal(await evaluate<number>('document.querySelectorAll("[data-online-result] .playback-actions button").length'),2)
+    const beforeSearchNext=player.snapshot();await click('[data-search-next]');assert.equal(player.snapshot().currentId,beforeSearchNext.currentId)
+    const currentIndex=player.snapshot().queue.findIndex(item=>item.id===beforeSearchNext.currentId);assert.equal(player.snapshot().queue[currentIndex+1]!.target.kind,'candidate')
+    await click('[data-online-result] .playback-actions button:first-child');await wait('document.querySelector("[data-audio]").currentTime>0.15&&!document.querySelector("[data-audio]").paused')
+    report.searchPlaybackAndNextInsertionVerified=true
+    await evaluate('(()=>{const e=document.querySelector("[data-seek]");e.value="2400";e.dispatchEvent(new Event("input",{bubbles:true}));e.dispatchEvent(new Event("change",{bubbles:true}))})()');await wait('document.querySelector("[data-audio]").currentTime>=2.3')
+    await click('[data-play-toggle]');await wait('document.querySelector("[data-audio]").paused')
+    const beforeQuality=player.snapshot();await click('[data-player-quality]');await click('[data-quality="192"]');await wait('document.querySelector("[data-audio]").readyState>=1&&document.querySelector("[data-audio]").currentTime>=2.3')
+    assert.equal(player.snapshot().selectedQuality,192);assert.equal(player.snapshot().currentId,beforeQuality.currentId);assert.equal(player.snapshot().desiredPlaying,false);assert(player.snapshot().positionMs>=2300)
+    await click('[data-player-quality]');await click('[data-quality="128"]');await wait('document.querySelector("[data-audio]").readyState>=1&&document.querySelector("[data-audio]").currentTime>=2.3')
+    report.qualityMenuPreservesPausedProgress=true
+    await set({currentPage:'settings'});await evaluate('(()=>{const e=document.querySelector("[data-default-quality]");e.value="740";e.dispatchEvent(new Event("change",{bubbles:true}))})()');await wait('document.querySelector("[data-default-quality]").value==="740"');assert.equal(db.getPreferences().defaultPlaybackQuality,740);await set({defaultPlaybackQuality:320})
+    await click('[data-download]');await wait('Boolean(document.querySelector("[data-download-save]"))')
+    const volumeBeforeDownload=db.getPreferences().volume;await key('Up');assert.equal(db.getPreferences().volume,volumeBeforeDownload)
+    await evaluate('(()=>{const e=document.querySelector("[data-download-quality]");e.value="999";e.dispatchEvent(new Event("change",{bubbles:true}))})()');await wait('Boolean(document.querySelector("[data-download-fallback]"))&&Boolean(document.querySelector("[data-download-save]"))')
+    await layout('download-quality-fallback');await capture('download-quality-fallback');await click('[data-download-save]');await wait('Boolean(document.querySelector("[data-download-complete]"))')
+    const downloaded=await evaluate<{ok:boolean;value:{filename:string;totalBytes:number;receivedBytes:number;phase:string}}>('window.suMusic.getDownload()');assert(downloaded.ok);assert.equal(downloaded.value.phase,'completed');assert.equal(downloaded.value.receivedBytes,downloaded.value.totalBytes);assert.equal(fs.statSync(path.join(root,'downloads',downloaded.value.filename)).size,downloaded.value.receivedBytes)
+    assert.equal(player.snapshot().desiredPlaying,false);await key('Escape');await wait('!document.querySelector("[data-download-dialog]").open')
+    report.downloadQualityConfirmationAndCompleteExport=true
     }
     await evaluate('window.suMusic.playerCommand({type:"control",action:"stop"})');await wait('document.querySelector("[data-audio]").paused')
-    await set({currentPage:'settings'});await click('[data-notices]');await wait('document.querySelector("dialog").open');await layout('license-dialog-minimum');if(functional){const notices=await evaluate<string>('document.querySelector("dialog pre").textContent');assert(notices.includes('qrcode')&&notices.includes('electron'))}await key('Escape');await wait('!document.querySelector("dialog").open');report.licensesKeyboardDismissed=true
+    await set({currentPage:'settings'});await click('[data-notices]');await wait('document.querySelector(".notices-dialog").open');await layout('license-dialog-minimum');if(functional){const notices=await evaluate<string>('document.querySelector(".notices-dialog pre").textContent');assert(notices.includes('qrcode')&&notices.includes('electron'))}await key('Escape');await wait('!document.querySelector(".notices-dialog").open');report.licensesKeyboardDismissed=true
     await click('[data-nav="library"]');await click('[data-view="list"]');await input('[aria-label="筛选歌单名称"]','默认收藏');await click('[data-collections] .collection-card');await wait('document.querySelector(".empty-inline")?.textContent.includes("没有曲目")');await layout('empty-playlist-minimum');report.emptyCollectionHasClearState=true
     await set({theme:'night',density:'compact',libraryView:'list',currentPage:'settings',volume:0});report.requestCounts=requests.get(root);report.elapsedMs=Math.round(performance.now()-began);report.passed=true
   }catch(error){report.error=error instanceof Error?error.message:'P4_SMOKE_FAILED';report.state={phase:player.snapshot().phase,reason:player.snapshot().reason};try{report.ui=await evaluate('(()=>{const c=document.querySelector(".content"),b=document.querySelector("[data-scroll-top]"),a=document.activeElement,r=b?.getBoundingClientRect();return{top:c?.scrollTop,disabled:b?.disabled,active:a?.outerHTML?.slice(0,300),nav:getComputedStyle(document.querySelector("[data-playlist-navigation]")).pointerEvents,hit:r?document.elementFromPoint((r.left+r.right)/2,(r.top+r.bottom)/2)?.outerHTML?.slice(0,300):null}})()');await capture('failure')}catch{}throw error}

@@ -15,6 +15,9 @@ import CacheSettings from './components/CacheSettings.vue'
 import TrackActions from './components/TrackActions.vue'
 import TrackArtwork from './components/TrackArtwork.vue'
 import NowPlaying from './components/NowPlaying.vue'
+import DownloadPanel from './components/DownloadPanel.vue'
+import type { DownloadState } from '../shared/download.ts'
+import { AUDIO_QUALITIES, AUDIO_QUALITY_LABELS } from '../shared/audio-quality.ts'
 import { useCurrentMetadata } from './current-metadata.ts'
 import type { AppState, Collection, CollectionDetail, CollectionKind, Page, Preferences, UpdateInfo } from '../shared/contracts.ts'
 import type { MatchResult, SourceCandidate, TrackReference } from '../shared/music.ts'
@@ -35,6 +38,7 @@ const detailFilter = ref('')
 const selectedPosition = ref<number | null>(null)
 const expandedPosition = ref<number | null>(null)
 const queueOpen = ref(false)
+const downloadOpen = ref(false), downloadState = ref<DownloadState | null>(null)
 const versionOpen = ref<{ reference?: TrackReference; candidate?: SourceCandidate } | null>(null)
 const previousPage = ref<Page>('library')
 const volume = ref(70)
@@ -612,6 +616,7 @@ async function clearAllHistory(): Promise<void> {
 }
 
 function keyboard(event: KeyboardEvent): void {
+  if(downloadOpen.value)return
   if (event.ctrlKey && event.key.toLowerCase() === 'k') {
     event.preventDefault()
     void openSearchFlyout()
@@ -628,7 +633,7 @@ function keyboard(event: KeyboardEvent): void {
   const target = event.target instanceof Element ? event.target as HTMLElement : null
   if (state.value && !event.defaultPrevented && !event.isComposing && !event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey &&
       !noticesDialog.value?.open && !searchFlyoutOpen.value && !versionOpen.value && !target?.isContentEditable &&
-      !target?.closest('input,textarea,select,[role="textbox"],[role="combobox"],[role="slider"],[role="dialog"],[role="menu"],[role="listbox"],[role="tree"],[role="tablist"]') &&
+      !target?.closest('input,textarea,select,.quality-picker,[role="textbox"],[role="combobox"],[role="slider"],[role="dialog"],[role="menu"],[role="listbox"],[role="tree"],[role="tablist"]') &&
       (event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
     event.preventDefault()
     saveVolume(volume.value + (event.key === 'ArrowUp' ? 5 : -5), true)
@@ -1036,7 +1041,7 @@ onBeforeUnmount(() => {
                           <button class="button" @click.stop="playTrack(track.position)">
                             <Icon name="play" />播放
                           </button>
-                          <button class="button" @click.stop="enqueue(track.position, 'next')">下一首播放</button>
+                          <button class="button" @click.stop="enqueue(track.position, 'next')"><Icon name="play-next" />下一首播放</button>
                           <button class="button" @click.stop="enqueue(track.position, 'end')">加入队列</button>
                           <button class="button" data-edit-version @click.stop="inspectOriginal({ collectionId: detail!.collection.id, position: track.position })">
                             {{ track.playbackReady ? '更换版本' : '选择版本' }}
@@ -1078,8 +1083,6 @@ onBeforeUnmount(() => {
         </div>
         <SourceSearch
           :request="searchRequest"
-          @original="inspectOriginal"
-          @candidate="inspectCandidate"
           @play="target => command({ type: 'play', target })"
           @next="target => command({ type: 'enqueue', target, placement: 'next' })"
         />
@@ -1140,6 +1143,10 @@ onBeforeUnmount(() => {
         </section>
         <section class="settings-group">
           <h2>播放与关闭</h2>
+          <div class="setting-row">
+            <div><h3>默认播放音质</h3><p>后续歌曲使用此音质；当前歌曲可在底部播放栏单独切换。不可用时依次尝试 320、128 kbps。</p></div>
+            <select class="setting-quality" aria-label="默认播放音质" data-default-quality :value="preferences?.defaultPlaybackQuality ?? 320" @change="patchPreferences({defaultPlaybackQuality:Number(($event.target as HTMLSelectElement).value) as 128|192|320|740|999})"><option v-for="quality in AUDIO_QUALITIES" :key="quality" :value="quality">{{ AUDIO_QUALITY_LABELS[quality] }}</option></select>
+          </div>
           <div class="setting-row">
             <div><h3>后台播放</h3><p>开启后，关闭窗口将进入系统托盘并继续播放。</p></div>
             <label class="background-toggle">
@@ -1241,21 +1248,26 @@ onBeforeUnmount(() => {
       @acted="versionActed"
     />
     <QueuePanel v-if="queueOpen" :player="player" @close="queueOpen = false" @command="command" />
+    <DownloadPanel :open="downloadOpen" :player="player" @close="downloadOpen=false" @state="value=>downloadState=value" />
     <PlayerBar
       :player="player"
       :volume="volume"
       :queue-open="queueOpen"
       :artwork-url="currentMetadata?.artworkUrl"
+      :download-state="downloadState"
       @command="command"
       @volume="updateVolume"
       @save-volume="saveVolume"
       @now="navigate('now')"
       @queue="toggleQueue"
+      @download="downloadOpen=true"
     />
     <div class="statusbar">
       <span>
         <span class="status-tick" aria-hidden="true"></span>
         {{ state ? '本机资料已就绪' : '正在连接本机资料' }}
+        <span v-if="downloadState?.phase==='completed'" class="download-status" role="status" :title="downloadState.filename??''">下载完成</span>
+        <span v-else-if="downloadState?.phase==='error'" class="download-status" role="alert" :title="downloadState.reason??''">下载失败，点击下载按钮重试</span>
         <span v-if="state?.app.testProfile" class="test-label">布局测试资料</span>
       </span>
       <span class="status-meta">
