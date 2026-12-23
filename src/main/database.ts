@@ -632,6 +632,25 @@ export class MusicDatabase {
     this.db.prepare('DELETE FROM p3_history WHERE id IN (SELECT id FROM p3_history WHERE account_key=? ORDER BY at DESC LIMIT -1 OFFSET 1000)').run(accountKey)
   }
   getHistory():HistoryEntry[]{return this.db.prepare('SELECT value_json FROM p3_history WHERE account_key=? ORDER BY at DESC LIMIT 200').all(this.currentAccountKey()).flatMap(row=>{try{return[JSON.parse(String(row.value_json)) as HistoryEntry]}catch{return[]}})}
+  getAccountHistory(accountKey=this.currentAccountKey(),limit=1000):HistoryEntry[]{return this.db.prepare('SELECT value_json FROM p3_history WHERE account_key=? ORDER BY at DESC LIMIT ?').all(accountKey,Math.max(1,Math.min(1000,Math.floor(limit)))).flatMap(row=>{try{return[JSON.parse(String(row.value_json)) as HistoryEntry]}catch{return[]}})}
+  getDailyCatalog(accountKey=this.currentAccountKey()):{collectionId:string;collectionName:string;collectionKind:CollectionKind;position:number;hash:string|null;title:string;artist:string|null;album:string|null;durationMs:number|null;playbackReady:boolean}[]{
+    const isSharedActive=(accountKey.startsWith('kg:')||accountKey.startsWith('ne:'))?1:0
+    return this.db.prepare(PRESENTATION_SELECT+" WHERE (c.account_key=? OR (?=1 AND c.account_key='local' AND c.kind='shared')) ORDER BY c.directory_order,t.position").all(accountKey,isSharedActive).map(row=>{
+      const presented=this.presentTrack(row)
+      return{
+        collectionId:String(row.collection_id),
+        collectionName:String(row.collection_name),
+        collectionKind:String(row.kind) as CollectionKind,
+        position:Number(row.position),
+        hash:row.hash==null?null:String(row.hash),
+        title:presented.title||presented.filename||'标题待补充',
+        artist:presented.artist,
+        album:presented.album,
+        durationMs:presented.durationMs,
+        playbackReady:Boolean(presented.playbackReady)
+      }
+    })
+  }
   getHistoryEntry(id:string):HistoryEntry|null{return this.getHistory().find(item=>item.id===id)??null}
   clearHistory():void{this.db.prepare('DELETE FROM p3_history WHERE account_key=?').run(this.currentAccountKey())}
   setIssue(reference:TrackReference,reason:string):void{

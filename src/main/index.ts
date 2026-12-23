@@ -12,6 +12,7 @@ import type { AppState, Result } from '../shared/contracts.ts'
 import { GdRequestBudget } from './music/budget.ts'
 import { GdNeteaseAdapter } from './music/gd.ts'
 import { MusicSourceService } from './music/service.ts'
+import { DailyRecommendationService } from './music/daily.ts'
 import { sourceMessage } from './music/errors.ts'
 import { validateCandidateId, validateOnlineSearchRequest, validateQuery, validateTrackReference } from '../shared/music.ts'
 import { PublicHttpClient } from './music/http.ts'
@@ -83,6 +84,7 @@ let vault: CredentialVault | null = null
 let log: LocalLog | null = null
 let budget: GdRequestBudget | null = null
 let music: MusicSourceService | null = null
+let daily: DailyRecommendationService | null = null
 let covers: CollectionCoverCache | null = null
 let trackMetadata: TrackMetadataService | null = null
 let account: AccountController | null = null
@@ -101,7 +103,7 @@ function shutdown():void {
   downloads?.close();downloads=null
   trackMetadata?.close();trackMetadata=null
   player?.close();player=null;mediaRegistry?.close();mediaRegistry=null;audioCache?.close();audioCache=null;account?.close();account=null
-  log?.event('shutdown');log=null;budget?.close();budget=null;database?.close();database=null;music=null
+  log?.event('shutdown');log=null;budget?.close();budget=null;database?.close();database=null;music=null;daily=null
 }
 function currentState(): AppState {
   if (!database || !vault) throw new Error('APPLICATION_NOT_READY')
@@ -273,7 +275,9 @@ function registerIPC(target: BrowserWindow): void {
       try{return audioCache!.setLimit(limit)}catch{throw new PlayerError('CACHE_LIMIT_SAVE_FAILED')}
     },
     [CHANNELS.checkUpdate]:(...args:unknown[])=>{if(args.length)throw new Error('INVALID_REQUEST');return updater!.check()},
-    [CHANNELS.applyUpdate]:async(...args:unknown[])=>{if(args.length)throw new Error('INVALID_REQUEST');const result=await updater!.stageAndLaunch();setTimeout(requestQuit,250);return result}
+    [CHANNELS.applyUpdate]:async(...args:unknown[])=>{if(args.length)throw new Error('INVALID_REQUEST');const result=await updater!.stageAndLaunch();setTimeout(requestQuit,250);return result},
+    [CHANNELS.dailyRecommendations]:(...args:unknown[])=>{if(args.length)throw new Error('INVALID_REQUEST');return daily!.get()},
+    [CHANNELS.refreshDailyRecommendations]:(...args:unknown[])=>{if(args.length)throw new Error('INVALID_REQUEST');return daily!.refresh()}
   }
   for (const [channel, handler] of Object.entries(handlers)) { ipcMain.removeHandler(channel); ipcMain.handle(channel, protect(handler)) }
 }
@@ -321,6 +325,7 @@ app.whenReady().then(async () => {
   const http = p4Smoke?p4MockHttp(smokeRoot):p3Smoke?p3MockHttp(smokeRoot):p1Smoke ? p1MockHttp(smokeRoot) : p2Smoke ? new PublicHttpClient(async input => { const result=metadataSmokeResponse(new URL(String(input)));if(!result)throw new Error('ACCOUNT_SMOKE_EXTERNAL_REQUEST');return result }) : new PublicHttpClient(liveFetch)
   const adapter=new GdNeteaseAdapter(database,budget,http)
   music = new MusicSourceService(database, adapter, new KugouShareImporter(http))
+  daily = new DailyRecommendationService(database)
   audioCache=new SongCache(database,app.getPath('userData'))
   mediaRegistry=new MediaRegistry(p3Smoke?p3MockAudio(path.dirname(app.getPath('userData'))):liveFetch,audioCache)
   playbackSources=new PlaybackSources(database,music,adapter,audioCache)

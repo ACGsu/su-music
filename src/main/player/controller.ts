@@ -283,6 +283,18 @@ export class PlayerController {
         const index=detail.tracks.findIndex(track=>track.position===command.position);if(index<0)throw new PlayerError('TRACK_NOT_FOUND')
         this.replace(detail.tracks.map(track=>this.makeEntry({kind:'original',reference:{collectionId:command.collectionId,position:track.position}})),index,command.skipUnavailable===true);break
       }
+      case'play_references':{
+        const entries:QueueEntry[]=[]
+        let startIndex=0
+        const requested=command.index??0
+        for(const [idx,reference] of command.references.entries()){
+          if(!this.db.getOriginal(reference))continue
+          if(idx===requested)startIndex=entries.length
+          entries.push(this.makeEntry({kind:'original',reference}))
+        }
+        if(!entries.length)throw new PlayerError('TRACK_NOT_FOUND')
+        this.replace(entries,Math.min(startIndex,entries.length-1),command.skipUnavailable===true);break
+      }
       case'enqueue':{
         if(this.state.queue.length>=20000)throw new PlayerError('QUEUE_LIMIT')
         const entry=this.makeEntry(command.target),current=this.state.queue.findIndex(item=>item.id===this.state.currentId)

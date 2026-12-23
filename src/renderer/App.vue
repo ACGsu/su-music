@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import Icon from './components/Icon.vue'
+import HomePage from './components/HomePage.vue'
 import ShareImport from './components/ShareImport.vue'
 import SourceSearch from './components/SourceSearch.vue'
 import VersionPanel from './components/VersionPanel.vue'
@@ -88,7 +89,7 @@ let libraryScroll = 0, detailRefreshGeneration = 0, lastSuccessfulSync: string |
 let unsubscribe: (() => void) | undefined
 let unsubscribePlayer: (() => void) | undefined
 
-const page = computed(() => state.value?.preferences.currentPage || 'library')
+const page = computed(() => state.value?.preferences.currentPage || 'home')
 watch(page, async (target, previous) => {
   if (previous === 'search' && target !== 'search') searchRequest.value = null
   if (target === 'search' && previous !== 'search') {
@@ -195,6 +196,7 @@ const shares = computed(() => (state.value?.library.collections || []).filter(it
 const pinned = computed(() => (state.value?.library.collections || []).filter(item => item.pinned))
 
 const navigation: { page: Page; label: string; icon: string }[] = [
+  { page: 'home', label: '主页', icon: 'home' },
   { page: 'library', label: '我的歌单', icon: 'library' },
   { page: 'search', label: '歌曲搜索', icon: 'search' },
   { page: 'history', label: '播放历史', icon: 'history' },
@@ -210,6 +212,7 @@ const tabs: { kind: 'all' | CollectionKind; label: string }[] = [
 ]
 
 const titles: Record<Page, string> = {
+  home: '主页',
   library: '我的歌单',
   search: '歌曲搜索',
   history: '播放历史',
@@ -458,7 +461,7 @@ async function navigate(target: Page, returning = false): Promise<void> {
     detailFilter.value = ''
   }
   await patchPreferences({ currentPage: target })
-  if (['history', 'review', 'local', 'settings'].includes(target)) void reloadPlaybackLibrary()
+  if (['home', 'history', 'review', 'local', 'settings'].includes(target)) void reloadPlaybackLibrary()
   if (returning) {
     await nextTick()
     if (contentElement.value) contentElement.value.scrollTop = target === 'search' ? 0 : previousScroll
@@ -670,6 +673,7 @@ onMounted(async () => {
     else error.value = result.error.message
     const initial = await window.suMusic.getPlayer()
     if (initial.ok) applyPlayer(initial.value)
+    if (page.value === 'home') void reloadPlaybackLibrary()
   } catch {
     error.value = '本机资料未能连接，请重新启动应用。'
   }
@@ -755,7 +759,7 @@ onBeforeUnmount(() => {
     </div>
 
     <aside v-if="page !== 'now'" class="sidebar" aria-label="主导航">
-      <div class="nav-caption">音乐与收藏 <span>01—05</span></div>
+      <div class="nav-caption">音乐与收藏 <span>01—06</span></div>
       <nav>
         <button
           v-for="item in navigation"
@@ -817,8 +821,22 @@ onBeforeUnmount(() => {
       </div>
       <div v-if="!state && !error" class="loading-copy" role="status">正在读取本机资料…</div>
 
+      <!-- Home Page -->
+      <HomePage
+        v-if="page === 'home'"
+        :collections="myCollections"
+        :position-count="state?.library.positionCount || 0"
+        :pinned="pinned"
+        :issue-count="playbackLibrary?.issues.length ?? 0"
+        :player="player"
+        :refresh-key="[state?.account?.activeProvider, state?.account?.cachedAccount?.id, state?.account?.netease?.cachedAccount?.uid, state?.account?.kugou?.sync?.lastSuccessAt, state?.account?.netease?.sync?.lastSuccessAt].join(':')"
+        @command="command"
+        @open-collection="openCollection"
+        @navigate="navigate"
+      />
+
       <!-- Library Page -->
-      <section v-if="page === 'library' && !detail" class="page library-page">
+      <section v-else-if="page === 'library' && !detail" class="page library-page">
         <div class="page-heading">
           <div>
             <p class="eyebrow">LOCAL COLLECTIONS / 01</p>

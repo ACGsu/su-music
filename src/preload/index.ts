@@ -65,7 +65,9 @@ const api: DesktopAPI = Object.freeze({
     const listener = (_event: unknown, state: AppState): void => callback(state)
     ipcRenderer.on(CHANNELS.changed, listener)
     return () => ipcRenderer.removeListener(CHANNELS.changed, listener)
-  }
+  },
+  getDailyRecommendations: () => ipcRenderer.invoke(CHANNELS.dailyRecommendations),
+  refreshDailyRecommendations: () => ipcRenderer.invoke(CHANNELS.refreshDailyRecommendations)
 })
 
 contextBridge.exposeInMainWorld('suMusic', api)

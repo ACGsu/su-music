@@ -1,6 +1,7 @@
 <script setup lang="ts">
 const props = defineProps<{ name: string }>()
 const paths: Record<string, string> = {
+  home: 'M3 10.5L12 3l9 7.5V20a1 1 0 0 1-1 1h-5.5v-6h-5v6H4a1 1 0 0 1-1-1z',
   library: 'M4 4h5v16H4zM11 4h4v16h-4zM17 5l3-1 3 15-3 1z',
   search: 'M10.5 4a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13M16 16l5 5',
   history: 'M4 10a8 8 0 1 1 1 7M4 4v6h6M12 7v5l3 2',

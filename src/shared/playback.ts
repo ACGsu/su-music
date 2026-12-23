@@ -37,6 +37,7 @@ export function validateAudioCacheLimit(input:unknown):number{
 export interface PlaybackLibrary {local:LocalTrack[];history:HistoryEntry[];issues:ProblemTrack[];cache:AudioCacheState}
 export type PlayerCommand =
   {type:'play';target:PlaybackTarget}|{type:'play_collection';collectionId:string;position:number;skipUnavailable?:boolean}|
+  {type:'play_references';references:TrackReference[];index?:number;skipUnavailable?:boolean}|
   {type:'enqueue';target:PlaybackTarget;placement:'next'|'end'}|{type:'control';action:'resume'|'pause'|'next'|'previous'|'stop'}|
   {type:'seek';positionMs:number}|{type:'mode';mode:PlaybackMode}|{type:'queue_jump';id:string}|
   {type:'quality';currentId:string;quality:AudioQuality}|
@@ -58,13 +59,22 @@ export function validatePlaybackTarget(input:unknown):PlaybackTarget{
   throw new Error('INVALID_REQUEST')
 }
 export function validatePlayerCommand(input:unknown):PlayerCommand{
-  const all=plain(input,['type','target','collectionId','position','placement','action','positionMs','mode','id','index','reference','candidate','persistence','localId','skipUnavailable','currentId','quality'])
-  const keys:Record<string,string[]>={play:['type','target'],play_collection:['type','collectionId','position'],enqueue:['type','target','placement'],control:['type','action'],seek:['type','positionMs'],mode:['type','mode'],quality:['type','currentId','quality'],queue_jump:['type','id'],queue_remove:['type','id'],queue_move:['type','id','index'],choose:['type','reference','candidate','persistence'],restore_original:['type','reference'],link_local:['type','reference','localId'],retry:['type']}
-  const type=String(all.type),extra=type==='play_collection'&&Object.hasOwn(all,'skipUnavailable')?1:0
-  if(!Object.hasOwn(keys,type)||Object.keys(all).length!==keys[type]!.length+extra||Object.keys(all).some(key=>!keys[type]!.includes(key)&&!(extra&&key==='skipUnavailable')))throw new Error('INVALID_REQUEST')
+  const all=plain(input,['type','target','collectionId','position','placement','action','positionMs','mode','id','index','reference','references','candidate','persistence','localId','skipUnavailable','currentId','quality'])
+  const keys:Record<string,string[]>={play:['type','target'],play_collection:['type','collectionId','position'],play_references:['type','references'],enqueue:['type','target','placement'],control:['type','action'],seek:['type','positionMs'],mode:['type','mode'],quality:['type','currentId','quality'],queue_jump:['type','id'],queue_remove:['type','id'],queue_move:['type','id','index'],choose:['type','reference','candidate','persistence'],restore_original:['type','reference'],link_local:['type','reference','localId'],retry:['type']}
+  const type=String(all.type)
+  const extra=type==='play_collection'&&Object.hasOwn(all,'skipUnavailable')?1
+    :type==='play_references'?(Object.hasOwn(all,'skipUnavailable')?1:0)+(Object.hasOwn(all,'index')?1:0):0
+  if(!Object.hasOwn(keys,type)||Object.keys(all).length!==keys[type]!.length+extra||Object.keys(all).some(key=>!keys[type]!.includes(key)&&!(extra&&(key==='skipUnavailable'||type==='play_references'&&key==='index'))))throw new Error('INVALID_REQUEST')
   switch(type){
     case'play':return{type,target:validatePlaybackTarget(all.target)}
     case'play_collection':{if(extra&&typeof all.skipUnavailable!=='boolean')break;const reference=validateTrackReference({collectionId:all.collectionId,position:all.position});return{type,collectionId:reference.collectionId,position:reference.position,...(extra?{skipUnavailable:all.skipUnavailable as boolean}:{})}}
+    case'play_references':{
+      if(!Array.isArray(all.references)||!all.references.length||all.references.length>100)break
+      if(Object.hasOwn(all,'skipUnavailable')&&typeof all.skipUnavailable!=='boolean')break
+      if(Object.hasOwn(all,'index')&&(typeof all.index!=='number'||!Number.isSafeInteger(all.index)||all.index<0||all.index>=all.references.length))break
+      const references=all.references.map(item=>validateTrackReference(item))
+      return{type,references,...(Object.hasOwn(all,'index')?{index:all.index as number}:{}),...(Object.hasOwn(all,'skipUnavailable')?{skipUnavailable:all.skipUnavailable as boolean}:{})}
+    }
     case'enqueue':if(all.placement!=='next'&&all.placement!=='end')break;return{type,target:validatePlaybackTarget(all.target),placement:all.placement}
     case'control':if(!['resume','pause','next','previous','stop'].includes(String(all.action)))break;return{type,action:all.action as 'resume'|'pause'|'next'|'previous'|'stop'}
     case'seek':if(typeof all.positionMs!=='number'||!Number.isFinite(all.positionMs)||all.positionMs<0||all.positionMs>86400000)break;return{type,positionMs:all.positionMs}

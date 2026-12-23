@@ -14,7 +14,7 @@ export async function verifyDesktopSecurity(window: BrowserWindow, root: string)
     'matchTrack','checkResource','startLogin','cancelLogin','logout','syncAccount','cancelSync',
     'connectNetease','refreshNetease','cancelNeteaseSync','logoutNetease','switchAccount',
     'getSearchHistory','addSearchHistory','removeSearchHistory','clearSearchHistory',
-    'setPinned','getPlayer','playerCommand','reportMediaEvent','getPlaybackLibrary','locateCurrentTrack','getTrackArtwork','getCurrentTrackMetadata','importLocal','removeLocal',
+    'setPinned','getPlayer','playerCommand','reportMediaEvent','getPlaybackLibrary','locateCurrentTrack','getTrackArtwork','getCurrentTrackMetadata','getDailyRecommendations','refreshDailyRecommendations','importLocal','removeLocal',
     'clearHistory','playHistory','enqueueHistory','chooseCacheDirectory','resetCacheDirectory','clearAudioCache','setAudioCacheLimit','getDownload','prepareDownload','saveDownload','cancelDownload','onDownloadChanged','checkUpdate','applyUpdate','onPlayerChanged'
   ].sort())
   for (const command of [

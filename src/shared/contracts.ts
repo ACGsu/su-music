@@ -5,6 +5,7 @@ import type { CurrentTrackMetadata, TrackArtwork } from './metadata.ts'
 import type { AudioQuality } from './audio-quality.ts'
 import { DEFAULT_AUDIO_QUALITY, AUDIO_QUALITIES } from './audio-quality.ts'
 import type { DownloadRequest, DownloadState } from './download.ts'
+import type { DailyRecommendations } from './daily.ts'
 
 export const CHANNELS = Object.freeze({
   state: 'su:state', preferences: 'su:preferences', collection: 'su:collection', notices: 'su:notices', changed: 'su:changed',
@@ -18,9 +19,10 @@ export const CHANNELS = Object.freeze({
   locateCurrentTrack: 'su:locate-current-track', setCacheLimit: 'su:set-cache-limit',
   trackArtwork: 'su:track-artwork', currentTrackMetadata: 'su:current-track-metadata',
   download: 'su:download', prepareDownload: 'su:prepare-download', saveDownload: 'su:save-download', cancelDownload: 'su:cancel-download', downloadChanged: 'su:download-changed',
-  chooseCache: 'su:choose-cache', resetCache: 'su:reset-cache', clearCache: 'su:clear-cache', checkUpdate: 'su:check-update', applyUpdate: 'su:apply-update'
+  chooseCache: 'su:choose-cache', resetCache: 'su:reset-cache', clearCache: 'su:clear-cache', checkUpdate: 'su:check-update', applyUpdate: 'su:apply-update',
+  dailyRecommendations: 'su:daily-recommendations', refreshDailyRecommendations: 'su:refresh-daily-recommendations'
 })
-export const PAGES = ['library', 'search', 'history', 'review', 'local', 'settings', 'now'] as const
+export const PAGES = ['home', 'library', 'search', 'history', 'review', 'local', 'settings', 'now'] as const
 export type Page = typeof PAGES[number]
 export type ThemeChoice = 'system' | 'day' | 'night'
 export type EffectiveTheme = 'day' | 'night'
@@ -35,7 +37,7 @@ export interface Preferences {
   backgroundPlayback: boolean
   defaultPlaybackQuality: AudioQuality
 }
-export const DEFAULT_PREFERENCES: Readonly<Preferences> = Object.freeze({ theme: 'system', density: 'comfortable', libraryView: 'grid', librarySort: 'recent', currentPage: 'library', volume: 70, backgroundPlayback: false, defaultPlaybackQuality: DEFAULT_AUDIO_QUALITY })
+export const DEFAULT_PREFERENCES: Readonly<Preferences> = Object.freeze({ theme: 'system', density: 'comfortable', libraryView: 'grid', librarySort: 'recent', currentPage: 'home', volume: 70, backgroundPlayback: false, defaultPlaybackQuality: DEFAULT_AUDIO_QUALITY })
 export interface Collection {
   id: string
   name: string
@@ -131,6 +133,8 @@ export interface DesktopAPI {
   applyUpdate(): Promise<Result<UpdateInfo>>
   onPlayerChanged(callback: (state: PlayerState) => void): () => void
   onStateChanged(callback: (state: AppState) => void): () => void
+  getDailyRecommendations(): Promise<Result<DailyRecommendations>>
+  refreshDailyRecommendations(): Promise<Result<DailyRecommendations>>
 }
 export function validatePreferencesPatch(input: unknown): Partial<Preferences> {
   if (typeof input !== 'object' || input === null || Array.isArray(input)) throw new Error('INVALID_PREFERENCES')
