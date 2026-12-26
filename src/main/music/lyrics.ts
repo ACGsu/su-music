@@ -69,3 +69,21 @@ export function parseNeteaseLyrics(input: unknown): TrackLyrics {
   }
   return { ...emptyLyrics('timed'), lines }
 }
+
+const MAX_KUGOU_LYRIC_BASE64 = 1024 * 1024
+
+export function parseKugouLyrics(input: unknown): TrackLyrics {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw new SourceError('SOURCE_RESPONSE_INVALID')
+  const body = input as Record<string, unknown>
+  if (body.status !== 200 || typeof body.content !== 'string') throw new SourceError('SOURCE_RESPONSE_INVALID')
+  if (body.content.length > MAX_KUGOU_LYRIC_BASE64) throw new SourceError('SOURCE_BODY_TOO_LARGE')
+  const decoded = Buffer.from(body.content, 'base64').toString('utf8')
+  const original = parseLrc(decoded)
+  const instrumental = (value: string) => /^(?:纯音乐[，,。\s]*(?:请欣赏)?|instrumental)$/i.test(value)
+  if (original.lines.length && original.lines.every(line => instrumental(line.text))) return emptyLyrics('instrumental')
+  if (!original.lines.length) {
+    if (instrumental(original.text)) return emptyLyrics('instrumental')
+    return original.text ? { ...emptyLyrics('plain'), text: original.text } : emptyLyrics()
+  }
+  return { ...emptyLyrics('timed'), lines: original.lines.map(line => ({ ...line, translation: null })) }
+}

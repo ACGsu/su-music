@@ -11,7 +11,7 @@ export async function verifyDesktopSecurity(window: BrowserWindow, root: string)
   assert.equal(bridge.node, false); assert.equal(bridge.frozen, true)
   assert.deepEqual(bridge.methods.sort(), [
     'getCollection','getNotices','getState','onStateChanged','setPreferences','importShare','searchOnline',
-    'matchTrack','checkResource','startLogin','cancelLogin','logout','syncAccount','cancelSync',
+    'matchTrack','checkResource','startLogin','cancelLogin','logout','syncAccount','cancelSync','refreshKugouVip','claimDailyVip',
     'connectNetease','refreshNetease','cancelNeteaseSync','logoutNetease','switchAccount',
     'getSearchHistory','addSearchHistory','removeSearchHistory','clearSearchHistory',
     'setPinned','getPlayer','playerCommand','reportMediaEvent','getPlaybackLibrary','locateCurrentTrack','getTrackArtwork','getCurrentTrackMetadata','getDailyRecommendations','refreshDailyRecommendations','importLocal','removeLocal',
@@ -33,6 +33,10 @@ export async function verifyDesktopSecurity(window: BrowserWindow, root: string)
     ,'window.suMusic.saveDownload({id:"one",confirmed:true,filename:"C:/private"})'
     ,'window.suMusic.cancelDownload("../private")'
     ,'window.suMusic.playerCommand({type:"quality",currentId:"one",quality:500})'
+    ,'window.suMusic.startLogin("invalid")'
+    ,'window.suMusic.startLogin({platform:"concept",token:"x"})'
+    ,'window.suMusic.refreshKugouVip({url:"https://127.0.0.1/private"})'
+    ,'window.suMusic.claimDailyVip({url:"https://127.0.0.1/private"})'
   ]) assert.equal((await evaluate<{ok: boolean}>(command)).ok, false)
   const marker = path.join(root, 'outside-renderer-marker.txt')
   fs.writeFileSync(marker, 'synthetic-private-file')

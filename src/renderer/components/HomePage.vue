@@ -65,7 +65,6 @@ const monthShort = computed(() => {
 })
 
 const trackCount = computed(() => daily.value?.items.length ?? 0)
-const batchLabel = computed(() => `BATCH #${String((daily.value?.batch ?? 0) + 1).padStart(2, '0')}`)
 const leadTrack = computed(() => daily.value?.items[0] ?? null)
 const leadTrackKey = computed(() => {
   const track = leadTrack.value
@@ -202,8 +201,6 @@ onBeforeUnmount(() => {
         <div class="home-hero-copy">
           <div class="home-hero-meta">
             <span class="deco-coord-active">{{ displayDate }}</span>
-            <span class="home-accent-tick" aria-hidden="true"></span>
-            <span class="deco-coord">DAILY MIX · {{ batchLabel }}</span>
           </div>
 
           <div class="home-wordmark">
@@ -359,7 +356,7 @@ onBeforeUnmount(() => {
 
       <div class="daily-header">
         <div>
-          <p class="eyebrow">DAILY RECOMMENDATIONS · {{ displayDate }} · {{ batchLabel }}</p>
+          <p class="eyebrow">DAILY RECOMMENDATIONS · {{ displayDate }}</p>
           <h1>每日推荐</h1>
         </div>
         <div class="daily-header-actions">

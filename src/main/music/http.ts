@@ -2,7 +2,8 @@ import { SourceError } from './errors.ts'
 
 export type HttpScope = 'gd' | 'netease' | 'kugou' | 'audio' | 'cover'
 export type FetchFunction = typeof fetch
-const audioHost = (host: string): boolean => ['music.126.net', 'music.163.com', 'music126.net'].some(domain => host === domain || host.endsWith('.' + domain))
+const kugouAudioHost = (host: string): boolean => /^(?:fs(?:android|mobile|open|bss|sy|ios)?|webfs|sycdn|bssdlbig|sharefs|m\d+)(?:\.[a-z0-9-]+)?\.kugou\.com$/i.test(host)
+const audioHost = (host: string): boolean => ['music.126.net', 'music.163.com', 'music126.net'].some(domain => host === domain || host.endsWith('.' + domain)) || kugouAudioHost(host)
 const coverHost = (host: string): boolean => /(?:^|\.)(?:kugou\.com|kgimg\.com|music\.126\.net|126\.net|163\.com)$/.test(host)
 const neteaseHost = (host: string): boolean => ['music.163.com', 'y.music.163.com', '163cn.tv', '163.lu'].includes(host)
 

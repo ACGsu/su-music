@@ -7,13 +7,13 @@ import { MusicDatabase } from './database.ts'
 import { CredentialVault } from './vault.ts'
 import { LocalLog } from './logging.ts'
 import { APP_URL, DEVELOPMENT_URL, PRODUCTION_CSP, assetPath, isTrustedPage, safeCode } from './security.ts'
-import { CHANNELS, validatePreferencesPatch } from '../shared/contracts.ts'
+import { CHANNELS, validateKugouPlatform, validatePreferencesPatch } from '../shared/contracts.ts'
 import type { AppState, Result } from '../shared/contracts.ts'
 import { GdRequestBudget } from './music/budget.ts'
 import { GdNeteaseAdapter } from './music/gd.ts'
 import { MusicSourceService } from './music/service.ts'
 import { DailyRecommendationService } from './music/daily.ts'
-import { sourceMessage } from './music/errors.ts'
+import { SourceError, sourceMessage } from './music/errors.ts'
 import { validateCandidateId, validateOnlineSearchRequest, validateQuery, validateTrackReference } from '../shared/music.ts'
 import { PublicHttpClient } from './music/http.ts'
 import { KugouShareImporter } from './music/share.ts'
@@ -154,15 +154,32 @@ function syncNativeTheme(): void {
 function playbackLibrary():PlaybackLibrary{return{local:database!.getLocalTracks(),history:database!.getHistory(),issues:database!.getIssues(),cache:audioCache!.snapshot()}}
 function localId(value:unknown):string{if(typeof value!=='string'||!/^[-\w]{1,128}$/.test(value))throw new Error('INVALID_REQUEST');return value}
 function registerIPC(target: BrowserWindow): void {
-  const protect = (handler: (...args: unknown[]) => unknown) => async (event: Electron.IpcMainInvokeEvent, ...args: unknown[]): Promise<Result<unknown>> => {
+  const protect = (channel: string, handler: (...args: unknown[]) => unknown) => async (event: Electron.IpcMainInvokeEvent, ...args: unknown[]): Promise<Result<unknown>> => {
     if (target.isDestroyed() || target.webContents.isDestroyed()) return { ok: false, error: { code: 'IPC_SENDER_DENIED', message: '此请求无法执行。' } }
     const frame = event.senderFrame, main = target.webContents.mainFrame
     if (event.sender !== target.webContents || !frame || frame.processId !== main.processId || frame.routingId !== main.routingId || !isTrustedPage(frame.url, expectedURL)) {
-      log?.event('ipc_rejected', { code: 'IPC_SENDER_DENIED' })
+      log?.event('ipc_rejected', { code: 'IPC_SENDER_DENIED', channel })
       return { ok: false, error: { code: 'IPC_SENDER_DENIED', message: '此请求无法执行。' } }
     }
     try { return { ok: true, value: await handler(...args) } }
-    catch (error) { log?.event('error', { code: safeCode(error) }); return { ok: false, error: { code: safeCode(error), message: safeCode(error)==='TRAY_UNAVAILABLE'?'系统托盘暂不可用，窗口将保持显示，请稍后重试。':error instanceof UpdateError?updateMessage(error):error instanceof PlayerError?playerMessage(error):accountMessage(error)??sourceMessage(error) } } }
+    catch (error) {
+      const code = safeCode(error)
+      log?.event('error', { code, channel })
+      const message = code === 'TRAY_UNAVAILABLE'
+        ? '系统托盘暂不可用，窗口将保持显示，请稍后重试。'
+        : code === 'INVALID_PLATFORM'
+          ? '不支持的酷狗版本选项。'
+          : code === 'INVALID_REQUEST'
+            ? '请求参数无效。'
+            : error instanceof UpdateError
+              ? updateMessage(error)
+              : error instanceof PlayerError
+                ? playerMessage(error)
+                : error instanceof SourceError
+                  ? sourceMessage(error)
+                  : accountMessage(error) ?? sourceMessage(error)
+      return { ok: false, error: { code, message } }
+    }
   }
   const force = (args: unknown[]): boolean => {
     if (args.length < 1 || args.length > 2 || args[1] !== undefined && typeof args[1] !== 'boolean') throw new Error('INVALID_REQUEST')
@@ -226,11 +243,25 @@ function registerIPC(target: BrowserWindow): void {
     },
     [CHANNELS.matchTrack]: (...args: unknown[]) => { const refresh = force(args); return music!.match(validateTrackReference(args[0]), refresh) },
     [CHANNELS.checkResource]: (...args: unknown[]) => { const refresh = force(args); return music!.checkResource(validateCandidateId(args[0]), refresh) },
-    [CHANNELS.login]:async(...args:unknown[])=>{if(args.length)throw new Error('INVALID_REQUEST');await account!.startLogin();return currentState()},
+    [CHANNELS.login]: async (...args: unknown[]) => {
+      if (args.length > 1) throw new Error('INVALID_REQUEST')
+      await account!.startLogin(validateKugouPlatform(args[0]))
+      return currentState()
+    },
     [CHANNELS.cancelLogin]:(...args:unknown[])=>{if(args.length)throw new Error('INVALID_REQUEST');account!.cancelLogin();return currentState()},
     [CHANNELS.logout]:async(...args:unknown[])=>{if(args.length)throw new Error('INVALID_REQUEST');await account!.logout();return currentState()},
     [CHANNELS.sync]:(...args:unknown[])=>{if(args.length)throw new Error('INVALID_REQUEST');void account!.sync().catch(()=>{});return currentState()},
     [CHANNELS.cancelSync]:(...args:unknown[])=>{if(args.length)throw new Error('INVALID_REQUEST');account!.cancelSync();return currentState()},
+    [CHANNELS.refreshKugouVip]: async (...args: unknown[]) => {
+      if (args.length > 0 && args.some(v => v !== undefined)) throw new Error('INVALID_REQUEST')
+      await account!.refreshKugouVip()
+      return currentState()
+    },
+    [CHANNELS.claimDailyVip]: async (...args: unknown[]) => {
+      if (args.length > 0 && args.some(v => v !== undefined)) throw new Error('INVALID_REQUEST')
+      await account!.claimDailyVip()
+      return currentState()
+    },
     [CHANNELS.neteaseConnect]: async (...args: unknown[]) => { if (args.length !== 1 || typeof args[0] !== 'string') throw new Error('INVALID_REQUEST'); await account!.connectNetease(args[0]); return currentState() },
     [CHANNELS.neteaseRefresh]: async (...args: unknown[]) => { if (args.length) throw new Error('INVALID_REQUEST'); await account!.refreshNetease(); return currentState() },
     [CHANNELS.neteaseCancel]: (...args: unknown[]) => { if (args.length) throw new Error('INVALID_REQUEST'); account!.cancelNeteaseSync(); return currentState() },
@@ -279,7 +310,7 @@ function registerIPC(target: BrowserWindow): void {
     [CHANNELS.dailyRecommendations]:(...args:unknown[])=>{if(args.length)throw new Error('INVALID_REQUEST');return daily!.get()},
     [CHANNELS.refreshDailyRecommendations]:(...args:unknown[])=>{if(args.length)throw new Error('INVALID_REQUEST');return daily!.refresh()}
   }
-  for (const [channel, handler] of Object.entries(handlers)) { ipcMain.removeHandler(channel); ipcMain.handle(channel, protect(handler)) }
+  for (const [channel, handler] of Object.entries(handlers)) { ipcMain.removeHandler(channel); ipcMain.handle(channel, protect(channel, handler)) }
 }
 async function createWindow(): Promise<void> {
   syncNativeTheme()
@@ -324,7 +355,7 @@ app.whenReady().then(async () => {
   const liveFetch=p4Smoke?p4MockFetch(smokeRoot):p3RealAudio?realAudioFetch():fetch
   const http = p4Smoke?p4MockHttp(smokeRoot):p3Smoke?p3MockHttp(smokeRoot):p1Smoke ? p1MockHttp(smokeRoot) : p2Smoke ? new PublicHttpClient(async input => { const result=metadataSmokeResponse(new URL(String(input)));if(!result)throw new Error('ACCOUNT_SMOKE_EXTERNAL_REQUEST');return result }) : new PublicHttpClient(liveFetch)
   const adapter=new GdNeteaseAdapter(database,budget,http)
-  music = new MusicSourceService(database, adapter, new KugouShareImporter(http))
+  music = new MusicSourceService(database, adapter, new KugouShareImporter(http), http)
   daily = new DailyRecommendationService(database)
   audioCache=new SongCache(database,app.getPath('userData'))
   mediaRegistry=new MediaRegistry(p3Smoke?p3MockAudio(path.dirname(app.getPath('userData'))):liveFetch,audioCache)
@@ -332,6 +363,7 @@ app.whenReady().then(async () => {
   player=new PlayerController(database,playbackSources,mediaRegistry,value=>{downloads?.accountChanged();background?.refreshMenu(value);if(window&&!window.isDestroyed())window.webContents.send(CHANNELS.playerChanged,value)})
   downloads=new AudioDownloadService({
     player:()=>player!.snapshot(),account:()=>database!.currentAccountKey(),adapter,cache:audioCache,http:new PublicHttpClient(p3Smoke?p3MockAudio(smokeRoot):liveFetch),
+    sources:playbackSources,kugouSnapshot:()=>player!.currentKugouSnapshot(),
     choosePath:async(filename,format)=>{
       if(p4Smoke){const directory=path.join(smokeRoot,'downloads');fs.mkdirSync(directory,{recursive:true});return path.join(directory,filename)}
       const result=await dialog.showSaveDialog(window!,{title:'保存歌曲',defaultPath:path.join(app.getPath('downloads'),filename),filters:[{name:format+' 音频',extensions:[format.toLowerCase()]}],properties:['showOverwriteConfirmation']})
@@ -368,6 +400,13 @@ app.whenReady().then(async () => {
     decrypt: async value => { const decoded = await safeStorage.decryptStringAsync(value); return { value: decoded.result, reencrypt: decoded.shouldReEncrypt } }
   })
   account=new AccountController(database,vault,p4Smoke?new P4Transport(smokeRoot):p2Smoke?new P2SmokeTransport(smokeRoot):new KugouHttpTransport(),updateTheme,p2Smoke?{firstPollMs:30,pollMs:100}:undefined,adapter)
+  music.setKugouSessionChecker(()=>({active:account!.hasKugouSession(),platform:account!.kugouPlatform()}))
+  playbackSources.setKugouResolver({
+    hasSession:()=>account!.hasKugouSession(),
+    platform:()=>account!.kugouPlatform(),
+    resolve:(meta,param,signal)=>account!.resolveKugouAudio(meta,param,signal)
+  })
+  trackMetadata.setKugouSnapshotProvider(()=>player!.currentKugouSnapshot())
   if(p2Live)database.setPreferences({currentPage:'settings'})
   log.event('startup', { schemaVersion: database.schemaVersion(), protectionAvailable })
   session.defaultSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false))

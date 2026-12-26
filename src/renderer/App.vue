@@ -119,7 +119,20 @@ const locationSignature = computed(() => [
   player.value?.now?.localId, player.value?.now?.localStamp, player.value?.historyRevision
 ].join('|'))
 watch([locationSignature, detail], () => { void refreshCurrentLocation() }, { immediate: true, flush: 'post' })
-watch(() => player.value?.media?.id, () => { if (page.value === 'settings') void reloadPlaybackLibrary() })
+const originalForVersion = computed(() => {
+  const ref = versionOpen.value?.reference
+  if (!ref || !detail.value || detail.value.collection.id !== ref.collectionId) return null
+  return detail.value.tracks.find(t => t.position === ref.position) ?? null
+})
+watch(() => player.value?.historyRevision, () => {
+  void reloadPlaybackLibrary()
+  if (playlistActive.value && detail.value) {
+    const id = detail.value.collection.id
+    void window.suMusic.getCollection(id).then(res => {
+      if (res.ok && res.value && detail.value?.collection.id === id) detail.value = res.value
+    })
+  }
+})
 
 async function refreshCurrentLocation(): Promise<void> {
   const generation = ++locationGeneration, id = detail.value?.collection.id, signature = locationSignature.value
@@ -262,6 +275,49 @@ const sidebarAccountConnected = computed(() => {
   const account = state.value?.account
   return account?.activeProvider === 'netease' ? Boolean(account.netease?.connected) : account?.kugou?.phase === 'authenticated'
 })
+const sidebarVipBadge = computed<{ kind: 'restricted' | 'pending' | 'vip'; label: string; title: string } | null>(() => {
+  const acc = state.value?.account
+  const kugou = acc?.kugou
+  if (acc?.activeProvider !== 'kugou' || kugou?.phase !== 'authenticated') return null
+  const vip = kugou.vip
+  if (!vip || (kugou.platform !== 'concept' && vip.status !== 'loaded' && !vip.isVip && vip.claimPhase !== 'risk_blocked' && vip.claimedToday !== false)) return null
+  if (vip.claimPhase === 'risk_blocked') {
+    return { kind: 'restricted', label: 'VIP 受限', title: '每日 VIP 领取受限，点击前往账号与设置查看' }
+  }
+  if (vip.claimedToday === false) {
+    return { kind: 'pending', label: 'VIP 待领', title: '概念版每日 VIP 待领取，点击前往账号页' }
+  }
+  if (vip.isVip) {
+    const platformHint = kugou.platform === 'standard' ? '（当前标准版登录，需切换概念版扫码以用于概念版直连）' : ''
+    return { kind: 'vip', label: 'VIP', title: `${vip.vipTypeLabel || '概念版 VIP'} · 到期 ${vip.expireAt || '未知'}${platformHint}` }
+  }
+  return null
+})
+
+const onlineKugouSource = computed(() => {
+  const kugou = state.value?.account?.kugou
+  if (kugou?.phase !== 'authenticated') {
+    return {
+      title: '酷狗概念版 / 标准版',
+      status: '未登录',
+      description: '登录酷狗账号后可优先直连原曲播放与下载（HTTPS 明文 MP3/FLAC，公开 LRC 原文歌词）。',
+      warning: null as string | null
+    }
+  }
+  const isConcept = kugou.platform === 'concept'
+  const warning = !isConcept && kugou.vip?.isVip
+    ? '当前为标准版 (1005) 登录，播放直连走标准版权益；如需使用概念版 VIP 听歌，请在上方切换为概念版 (3116) 扫码。'
+    : null
+  return {
+    title: isConcept ? '酷狗概念版' : '酷狗标准版',
+    status: '已接入 · 优先直连',
+    description: isConcept
+      ? '使用当前概念版账号直连原曲播放与下载，歌词取公开 LRC 原文；不可用、加密或试听片段自动回退 GD。'
+      : '使用当前标准版账号直连原曲播放与下载，歌词取公开 LRC 原文；不可用或无权限自动回退 GD。',
+    warning
+  }
+})
+const kugouAudioConnected = computed(() => state.value?.account?.kugou?.phase === 'authenticated')
 
 const canSwitchProvider = computed(() => {
   const acc = state.value?.account
@@ -728,7 +784,7 @@ onBeforeUnmount(() => {
         <input
           ref="searchFlyoutInput"
           v-model="searchFlyoutQuery"
-          placeholder="搜索网易云在线歌曲，按回车搜索"
+          placeholder="输入歌名或歌手，按回车搜索"
           aria-label="在线搜索输入"
           data-search-flyout-input
           @keydown.enter.prevent="submitFlyoutSearch()"
@@ -787,11 +843,24 @@ onBeforeUnmount(() => {
         <p v-if="!pinned.length" class="empty-pins">暂无置顶歌单</p>
       </div>
       <div class="sidebar-bottom">
-        <button class="sidebar-account-btn" data-sidebar-account @click="quickSwitchProvider" title="点击快速切换曲库">
-          <span class="neutral-dot" :class="{ connected: sidebarAccountConnected }" aria-hidden="true" data-account-dot></span>
-          <span>{{ sidebarAccountText }}</span>
-          <span v-if="canSwitchProvider" class="sidebar-account-switch">切换</span>
-        </button>
+        <div class="sidebar-account-row">
+          <button class="sidebar-account-btn" data-sidebar-account @click="quickSwitchProvider" title="点击快速切换曲库">
+            <span class="neutral-dot" :class="{ connected: sidebarAccountConnected }" aria-hidden="true" data-account-dot></span>
+            <span class="sidebar-account-text">{{ sidebarAccountText }}</span>
+            <span v-if="canSwitchProvider" class="sidebar-account-switch">切换</span>
+          </button>
+          <button
+            v-if="sidebarVipBadge"
+            class="sidebar-vip-badge"
+            :class="`is-${sidebarVipBadge.kind}`"
+            data-sidebar-vip-badge
+            :title="sidebarVipBadge.title"
+            @click="navigate('settings')"
+          >
+            <span v-if="sidebarVipBadge.kind === 'pending'" class="sidebar-vip-dot" aria-hidden="true"></span>
+            <span>{{ sidebarVipBadge.label }}</span>
+          </button>
+        </div>
         <button
           class="nav-item"
           :class="{ active: page === 'settings' }"
@@ -839,7 +908,7 @@ onBeforeUnmount(() => {
       <section v-else-if="page === 'library' && !detail" class="page library-page">
         <div class="page-heading">
           <div>
-            <p class="eyebrow">LOCAL COLLECTIONS / 01</p>
+            <p class="eyebrow">LOCAL COLLECTIONS</p>
             <h1>我的歌单</h1>
             <p class="page-description">收藏、整理，再回到熟悉的音乐。</p>
           </div>
@@ -1096,7 +1165,7 @@ onBeforeUnmount(() => {
           <div>
             <p class="eyebrow">MUSIC SEARCH</p>
             <h1>歌曲搜索</h1>
-            <p class="page-description">在在线网易云音源中查找音乐，每页 20 首。</p>
+            <p class="page-description">在线搜索歌曲，每页 20 首。</p>
           </div>
         </div>
         <SourceSearch
@@ -1129,15 +1198,23 @@ onBeforeUnmount(() => {
             </span>
           </div>
         </section>
-        <section class="settings-group">
+        <section class="settings-group" data-online-sources>
           <h2>在线音源</h2>
-          <div class="setting-row">
+          <div class="setting-row" data-online-source="kugou">
+            <div>
+              <h3>{{ onlineKugouSource.title }}</h3>
+              <p>{{ onlineKugouSource.description }}</p>
+              <p v-if="onlineKugouSource.warning" class="inline-warning" role="status">{{ onlineKugouSource.warning }}</p>
+            </div>
+            <span class="status-label">{{ onlineKugouSource.status }}</span>
+          </div>
+          <div class="setting-row" data-online-source="gd">
             <div>
               <h3>GD 音乐台 · 网易云</h3>
-              <p>GD音乐台(music.gdstudio.xyz) 提供在线搜索与资源解析。</p>
+              <p>GD音乐台(music.gdstudio.xyz) 提供在线搜索、网易云歌单资源与歌词解析。</p>
               <p>候选匹配和资源读取分别检查，曲目版本差异会保留。</p>
             </div>
-            <span class="status-label">已接入</span>
+            <span class="status-label">{{ kugouAudioConnected ? '已接入 · 备用回退' : '已接入' }}</span>
           </div>
         </section>
         <CacheSettings :cache="playbackLibrary?.cache ?? null" @changed="cacheChanged" />
@@ -1261,6 +1338,8 @@ onBeforeUnmount(() => {
       :reference="versionOpen.reference"
       :candidate="versionOpen.candidate"
       :locals="playbackLibrary?.local ?? []"
+      :kugou-logged-in="kugouAudioConnected"
+      :original-track="originalForVersion"
       @close="versionOpen = null"
       @checked="matchChecked"
       @acted="versionActed"

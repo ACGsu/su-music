@@ -12,7 +12,9 @@ const read=file=>fs.readFileSync(path.join(root,file)),json=file=>JSON.parse(rea
 const record=file=>{const bytes=read(file),stat=fs.statSync(path.join(root,file));return{path:file,bytes:bytes.length,sha256:sha(bytes),modifiedAt:stat.mtime.toISOString()}};
 const metadata=json('package.json'),archive=path.join(releaseRelative,'win-unpacked/resources/app.asar'),archivePath=path.join(root,archive);
 const listing=asar.listPackage(archivePath).map(file=>file.replaceAll('\\','/').replace(/^\/+/,''));
-const documents=['README.md','docs/AGENT.md','docs/KNOWN_LIMITATIONS.md','docs/TESTING.md'];
+const assetsDir=path.join(root,'docs/assets');
+const docAssets=fs.existsSync(assetsDir)?fs.readdirSync(assetsDir).filter(file=>/\.png$/i.test(file)&&fs.statSync(path.join(assetsDir,file)).isFile()).sort().map(file=>'docs/assets/'+file):[];
+const documents=['README.md','docs/AGENT.md','docs/KNOWN_LIMITATIONS.md','docs/TESTING.md',...docAssets];
 const licenses=fs.readdirSync(path.join(root,'licenses')).filter(file=>fs.statSync(path.join(root,'licenses',file)).isFile()).map(file=>'licenses/'+file);
 assert(licenses.includes('licenses/THIRD_PARTY_NOTICES.md'),'THIRD_PARTY_NOTICES_MISSING');
 const expected=['out/main/index.cjs','out/preload/index.cjs','out/renderer/index.html',...documents,'build/icon.ico',...licenses,...fs.readdirSync(path.join(root,'out/renderer/assets')).filter(file=>fs.statSync(path.join(root,'out/renderer/assets',file)).isFile()).map(file=>'out/renderer/assets/'+file)];

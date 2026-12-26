@@ -1,9 +1,12 @@
 <script setup lang="ts">
 import { ref, onMounted, onUnmounted, watch } from 'vue'
-import type { OnlineSearchResult, SourceCandidate } from '../../shared/music.ts'
-import { GD_ATTRIBUTION } from '../../shared/music.ts'
+import type { KugouSearchItem, OnlineSearchResult, SourceCandidate } from '../../shared/music.ts'
 import Icon from './Icon.vue'
 import type { PlaybackTarget } from '../../shared/playback.ts'
+
+type SearchRow =
+  | { kind: 'kugou'; key: string; item: KugouSearchItem }
+  | { kind: 'gd'; key: string; item: SourceCandidate }
 
 const props = defineProps<{ request?: { id: number; query: string } | null }>()
 const emit = defineEmits<{
@@ -17,12 +20,12 @@ const busy = ref(false)
 const loadingMore = ref(false)
 const error = ref('')
 const searched = ref(false)
-const results = ref<SourceCandidate[]>([])
+const results = ref<SearchRow[]>([])
 const page = ref(1)
 const hasMore = ref(false)
 const fromCache = ref(false)
 const metadataWarning = ref<string | null>(null)
-const seenTrackIds = new Set<string>()
+const seenIds = new Set<string>()
 const sentinel = ref<HTMLElement | null>(null)
 
 let generation = 0
@@ -30,6 +33,12 @@ let observer: IntersectionObserver | null = null
 
 function duration(value: number | null): string {
   return value === null ? '时长待补充' : Math.floor(value / 60000) + ':' + String(Math.floor(value / 1000) % 60).padStart(2, '0')
+}
+
+function rowTarget(row: SearchRow): PlaybackTarget {
+  return row.kind === 'kugou'
+    ? { kind: 'kugou_search', id: row.item.id }
+    : { kind: 'candidate', candidate: { providerId: row.item.providerId, sourceId: row.item.sourceId, trackId: row.item.trackId } }
 }
 
 async function search(force = false, keyword = query.value): Promise<void> {
@@ -45,7 +54,7 @@ async function search(force = false, keyword = query.value): Promise<void> {
   error.value = ''
   page.value = 1
   results.value = []
-  seenTrackIds.clear()
+  seenIds.clear()
   hasMore.value = false
 
   try {
@@ -93,17 +102,32 @@ function handlePageResults(data: OnlineSearchResult): void {
   fromCache.value = data.fromCache
   metadataWarning.value = data.metadataWarning
 
+  let pageCount = 0
   let newCount = 0
-  for (const item of data.candidates) {
-    if (!seenTrackIds.has(item.trackId)) {
-      seenTrackIds.add(item.trackId)
-      results.value.push(item)
-      newCount++
+  if (data.sourceKind === 'kugou' && data.kugouItems) {
+    pageCount = data.kugouItems.length
+    for (const item of data.kugouItems) {
+      const key = 'kg:' + item.id
+      if (!seenIds.has(key)) {
+        seenIds.add(key)
+        results.value.push({ kind: 'kugou', key, item })
+        newCount++
+      }
+    }
+  } else {
+    pageCount = data.candidates.length
+    for (const item of data.candidates) {
+      const key = 'gd:' + item.trackId
+      if (!seenIds.has(key)) {
+        seenIds.add(key)
+        results.value.push({ kind: 'gd', key, item })
+        newCount++
+      }
     }
   }
 
-  // Stop if less than 20 items in page, or no new candidates added, or hasMore is false
-  if (data.candidates.length < 20 || newCount === 0 || !data.hasMore) {
+  // Stop if less than 20 items in page, or no new items added, or hasMore is false
+  if (pageCount < 20 || newCount === 0 || !data.hasMore) {
     hasMore.value = false
   } else {
     hasMore.value = true
@@ -174,29 +198,28 @@ watch(sentinel, (el) => {
 
     <p v-if="error && !results.length" class="inline-warning" role="alert">{{ error }}</p>
     <p v-else-if="busy" class="source-note" role="status">正在查找并补全候选资料…</p>
-    <p class="source-note">{{ GD_ATTRIBUTION }} · 网易云音源。搜索结果可直接播放或添加到下一首。</p>
     <p v-if="searched && !busy" class="source-note">
       {{ fromCache ? '显示已缓存的搜索记录。' : '已更新搜索记录。' }} {{ metadataWarning || '' }}
     </p>
 
     <div v-if="searched && results.length" class="search-results">
       <article
-        v-for="item in results"
-        :key="item.trackId"
+        v-for="row in results"
+        :key="row.key"
         class="song-result"
         data-online-result
       >
         <div>
-          <h3>{{ item.title }}</h3>
-          <p>{{ item.artists.join('、') || '歌手资料缺失' }} · {{ duration(item.durationMs) }}</p>
-          <p class="source-note album-text" :title="item.album || '专辑资料缺失'">{{ item.album || '专辑资料缺失' }}</p>
-          <p v-if="!item.metadataComplete" class="source-note">资料待核对</p>
+          <h3>{{ row.item.title }}</h3>
+          <p>{{ row.item.artists.join('、') || '歌手资料缺失' }} · {{ duration(row.item.durationMs) }}</p>
+          <p class="source-note album-text" :title="row.item.album || '专辑资料缺失'">{{ row.item.album || '专辑资料缺失' }}</p>
+          <p v-if="row.kind === 'gd' && !row.item.metadataComplete" class="source-note">资料待核对</p>
         </div>
         <div class="playback-actions">
-          <button class="button" @click="emit('play', { kind: 'candidate', candidate: { providerId: item.providerId, sourceId: item.sourceId, trackId: item.trackId } })">
+          <button class="button" @click="emit('play', rowTarget(row))">
             <Icon name="play" />播放
           </button>
-          <button class="button" :aria-label="'下一首播放 '+item.title" data-search-next @click="emit('next', { kind: 'candidate', candidate: { providerId: item.providerId, sourceId: item.sourceId, trackId: item.trackId } })"><Icon name="play-next" />下一首播放</button>
+          <button class="button" :aria-label="'下一首播放 '+row.item.title" data-search-next @click="emit('next', rowTarget(row))"><Icon name="play-next" />下一首播放</button>
         </div>
       </article>
 

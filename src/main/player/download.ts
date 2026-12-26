@@ -10,6 +10,8 @@ import type { GdNeteaseAdapter } from '../music/gd.ts'
 import { PublicHttpClient } from '../music/http.ts'
 import { inspectAudioHeader } from '../music/audio.ts'
 import type { AudioHeader } from '../music/audio.ts'
+import type { InternalKugouSnapshot } from '../database.ts'
+import type { PlaybackSources } from './source.ts'
 import type { SongCache } from './cache.ts'
 import { PlayerError, playerMessage } from './errors.ts'
 
@@ -17,9 +19,10 @@ const MAX_BYTES = 512 * 1024 * 1024
 const TERMINAL = new Set(['completed', 'cancelled', 'error'])
 type FileSource = { kind: 'file'; filename: string; size: number; mtime: number }
 type DownloadSource = FileSource | { kind: 'remote'; url: string; size: number | null; qualityCode: number | null; bitrate: number | null }
-interface Job { state: DownloadState; account: string; controller: AbortController; source: DownloadSource | null; pinned: string | null; currentId: string; origin: PlaybackNow }
+interface Job { state: DownloadState; account: string; controller: AbortController; source: DownloadSource | null; pinned: string | null; currentId: string; origin: PlaybackNow; kugouSnapshot: InternalKugouSnapshot | null }
 interface DownloadDependencies {
   player: () => PlayerState; account: () => string; adapter: GdNeteaseAdapter; cache: SongCache; http: PublicHttpClient
+  sources?: PlaybackSources; kugouSnapshot?: () => InternalKugouSnapshot | null
   choosePath: (filename: string, format: string) => Promise<string | null>; changed: (state: DownloadState) => void
 }
 export function downloadFilename(title: string, artist: string | null, quality: string, format: string): string {
@@ -42,9 +45,10 @@ export class AudioDownloadService {
     const previous = this.job, replace = previous?.state.phase === 'ready' && previous.currentId === request.currentId
     if (previous && !TERMINAL.has(previous.state.phase) && !replace) throw new PlayerError('DOWNLOAD_BUSY')
     const player = this.deps.player(), now = replace ? previous.origin : player.now
-    if (!now || !replace && player.currentId !== request.currentId || !now.candidate && !now.localId) throw new PlayerError('TRACK_CHANGED')
+    const kugouSnapshot = replace ? previous.kugouSnapshot : (now?.sourceKind === 'kugou' ? this.deps.kugouSnapshot?.() ?? null : null)
+    if (!now || !replace && player.currentId !== request.currentId || (!now.candidate && !now.localId && !(now.sourceKind === 'kugou' && kugouSnapshot))) throw new PlayerError('TRACK_CHANGED')
     if (replace) this.cancel(previous.state.id)
-    const job: Job = { account: this.deps.account(), controller: new AbortController(), source: null, pinned: null, currentId: request.currentId, origin: structuredClone(now), state: {
+    const job: Job = { account: this.deps.account(), controller: new AbortController(), source: null, pinned: null, currentId: request.currentId, origin: structuredClone(now), kugouSnapshot: kugouSnapshot ? { ...kugouSnapshot } : null, state: {
       id: randomUUID(), phase: 'preparing', title: now.title, artist: now.artist, requestedQuality: request.quality,
       actualQuality: null, actualQualityText: '音质待确认', format: null, local: Boolean(now.localId), requiresConfirmation: false,
       receivedBytes: 0, totalBytes: null, filename: null, reason: null
@@ -58,6 +62,39 @@ export class AudioDownloadService {
         const header = this.fileHeader(local)
         this.setQuality(job, header, null, null)
         job.state.actualQualityText = header.bitrateKbps ? `${header.bitrateKbps} kbps · 原文件` : '原文件音质'
+      } else if (now.sourceKind === 'kugou') {
+        if (!job.kugouSnapshot || !this.deps.sources) throw new PlayerError('TRACK_CHANGED')
+        // Strictly pinned to Kugou: never silently fall back to GD inside download.
+        const resolved = await this.deps.sources.resolveKugouStream(job.kugouSnapshot, request.quality, {
+          force: previous?.state.phase === 'error' && previous.currentId === request.currentId,
+          signal: job.controller.signal
+        })
+        this.check(job)
+        if (!resolved.ok) {
+          throw new PlayerError(resolved.failure.code === 'ENCRYPTED_OR_UNSUPPORTED' ? 'MEDIA_NOT_AUDIO' : 'MEDIA_UNAVAILABLE')
+        }
+        if (resolved.result.kind === 'cache') {
+          const cached = resolved.result.cached
+          this.deps.cache.pin(cached.filename); job.pinned = cached.filename
+          job.source = { kind: 'file', filename: cached.filename, size: cached.size, mtime: cached.mtime }
+          this.setQuality(job, this.fileHeader(job.source), cached.qualityCode, cached.bitrate)
+        } else {
+          const resource = resolved.result
+          const response = await this.response(job, resource.url, { Range: 'bytes=0-65535', 'Accept-Encoding': 'identity' })
+          const size = this.responseSize(response, true)
+          const reader = response.body?.getReader()
+          if (!reader) throw new PlayerError('MEDIA_UNAVAILABLE')
+          let prefix = Buffer.alloc(0)
+          try {
+            while (prefix.length < 65536) {
+              const item = await this.read(job, reader)
+              if (item.done) break
+              prefix = Buffer.concat([prefix, Buffer.from(item.value.subarray(0, 65536 - prefix.length))])
+            }
+          } finally { await reader.cancel().catch(() => {}) }
+          this.setQuality(job, inspectAudioHeader(prefix), resource.qualityCode, resource.bitrateKbps)
+          job.source = { kind: 'remote', url: resource.url, size, qualityCode: resource.qualityCode, bitrate: resource.bitrateKbps }
+        }
       } else {
         const cached = this.deps.cache.lookup(candidateKey(now.candidate!), request.quality)
         if (cached) {

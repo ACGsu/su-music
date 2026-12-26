@@ -56,7 +56,7 @@ function volumeKey(event:KeyboardEvent):void{
             <small v-if="player?.qualityWarning">{{ player.qualityWarning }}</small>
           </div>
         </div>
-        <button class="icon-button download-toggle" :class="{'download-running':downloadRunning}" :disabled="!player?.now?.candidate&&!player?.now?.localId&&!downloadRunning" :title="downloadRunning?'下载进行中，点击查看':'下载当前歌曲'" :aria-label="downloadRunning?'查看下载进度':'下载当前歌曲'" data-download @click="qualityOpen=false;emit('download')"><Icon name="download" /></button>
+        <button class="icon-button download-toggle" :class="{'download-running':downloadRunning}" :disabled="!player?.now?.downloadable&&!player?.now?.candidate&&!player?.now?.localId&&!downloadRunning" :title="downloadRunning?'下载进行中，点击查看':'下载当前歌曲'" :aria-label="downloadRunning?'查看下载进度':'下载当前歌曲'" data-download @click="qualityOpen=false;emit('download')"><Icon name="download" /></button>
       </div>
       <label class="volume-control"><Icon name="volume" /><input :value="volume" :style="{ '--range-fill': volume + '%' }" type="range" min="0" max="100" aria-label="音量" data-volume @keydown="volumeKey" @input="emit('volume',Number(($event.target as HTMLInputElement).value))" @change="emit('saveVolume',Number(($event.target as HTMLInputElement).value))" /><span>{{ volume }}%</span></label>
       <button class="icon-button mode-toggle" :aria-label="modeNames[player?.mode??'sequence']+'，点击切换'" :title="modeNames[player?.mode??'sequence']" data-play-mode @click="changeMode"><Icon :name="player?.mode==='shuffle'?'shuffle':player?.mode==='repeat_one'?'repeat-one':'sequence'" /></button>

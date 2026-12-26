@@ -86,17 +86,28 @@ export class SongCache {
         const sidecar=path.join(root,name),sideStat=fs.lstatSync(sidecar)
         if(!sideStat.isFile()||sideStat.isSymbolicLink()||sideStat.size>16384)continue
         const row=JSON.parse(fs.readFileSync(sidecar,'utf8')) as CachedAudio,filename=path.join(root,name.slice(0,-5)+'.audio'),stat=fs.lstatSync(filename)
-        if(row.key!==name.slice(0,-5)||!/^gd:netease:[1-9]\d{0,17}$/.test(row.identity)||!['MP3','FLAC','WAV'].includes(row.format??'')||!stat.isFile()||stat.isSymbolicLink()||stat.size!==row.size||stat.mtimeMs!==row.mtime||row.size<=0||row.size>MAX_TRACK)continue
+        if(row.key!==name.slice(0,-5)||!/^(?:gd:netease:[1-9]\d{0,17}|kugou:[a-f0-9]{32})$/.test(row.identity)||!['MP3','FLAC','WAV'].includes(row.format??'')||!stat.isFile()||stat.isSymbolicLink()||stat.size!==row.size||stat.mtimeMs!==row.mtime||row.size<=0||row.size>MAX_TRACK)continue
         result.push({...row,filename})
       }catch{}
     }return result
   }
-  lookup(identity:string,quality?:AudioQuality):CachedAudio|null{
-    const found=this.entries().filter(item=>item.identity===identity&&(quality===undefined||inferAudioQuality(item)===quality)).sort((a,b)=>(b.bitrate??0)-(a.bitrate??0)||b.lastAccess-a.lastAccess)[0]
+  lookupFromEntries(entries:CachedAudio[],identity:string,quality?:AudioQuality):CachedAudio|null{
+    const found=entries.filter(item=>item.identity===identity&&(quality===undefined||inferAudioQuality(item)===quality)).sort((a,b)=>(b.bitrate??0)-(a.bitrate??0)||b.lastAccess-a.lastAccess)[0]
     if(!found)return null
     found.lastAccess=Date.now()
     try{this.saveMetadata(found)}catch{}
     return found
+  }
+  lookupAny(identity:string,qualities:readonly AudioQuality[]):CachedAudio|null{
+    const entries=this.entries()
+    for(const quality of qualities){
+      const found=this.lookupFromEntries(entries,identity,quality)
+      if(found)return found
+    }
+    return null
+  }
+  lookup(identity:string,quality?:AudioQuality):CachedAudio|null{
+    return this.lookupFromEntries(this.entries(),identity,quality)
   }
   private saveMetadata(record:CachedAudio):void{
     const {filename:_filename,...row}=record,sidecar=path.join(path.dirname(record.filename),record.key+'.json')

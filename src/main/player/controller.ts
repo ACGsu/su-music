@@ -1,6 +1,5 @@
 import {randomUUID} from 'node:crypto'
-import type {MusicDatabase} from '../database.ts'
-import type {CatalogChange} from '../database.ts'
+import type {CatalogChange,InternalKugouSnapshot,MusicDatabase} from '../database.ts'
 import type {SourceCandidate,TrackReference} from '../../shared/music.ts'
 import type {PlayerState,PlayerCommand,MediaEvent,QueueEntry,PlaybackTarget,HistoryEntry,PlaybackNow,CurrentTrackLocation} from '../../shared/playback.ts'
 import type {PlaybackAttempts} from '../music/gd.ts'
@@ -26,10 +25,12 @@ interface SavedSession {
     collectionName: string | null
     durationMs: number | null
     historyNow?: PlaybackNow
+    kugouSnapshot?: InternalKugouSnapshot
   }>
   currentId: string | null
   positionMs: number
   durationMs: number | null
+  currentKugou?: InternalKugouSnapshot | null
   now?: {
     title: string
     artist: string | null
@@ -41,10 +42,25 @@ interface SavedSession {
     collectionName: string | null
     binding: 'same' | 'alternative' | 'local' | 'direct'
     source?: string
+    sourceKind?: 'kugou' | 'gd' | 'local'
+    downloadable?: boolean
+    catalogDurationMs?: number | null
     candidate?: SourceCandidate | null
     localId?: string | null
     localStamp?: string
   } | null
+}
+
+function validKugouSnapshot(value: unknown): InternalKugouSnapshot | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null
+  const obj = value as Record<string, unknown>
+  const hash = typeof obj.hash === 'string' ? obj.hash.trim().toLowerCase() : ''
+  if (obj.kind !== 'kugou' || !/^[a-f0-9]{32}$/.test(hash)) return null
+  const albumId = typeof obj.albumId === 'string' && /^\d{1,24}$/.test(obj.albumId) ? obj.albumId : ''
+  const albumAudioId = typeof obj.albumAudioId === 'string' && /^\d{1,24}$/.test(obj.albumAudioId) ? obj.albumAudioId : ''
+  const catalogDurationMs = typeof obj.catalogDurationMs === 'number' && Number.isFinite(obj.catalogDurationMs) && obj.catalogDurationMs > 0 ? Math.round(obj.catalogDurationMs) : null
+  const platform = obj.platform === 'standard' || obj.platform === 'concept' ? obj.platform : null
+  return { kind: 'kugou', hash, albumId, albumAudioId, catalogDurationMs, platform }
 }
 
 export class PlayerController {
@@ -52,6 +68,10 @@ export class PlayerController {
   private generation=0
   private accountKey:string
   private attempts:PlaybackAttempts={used:0,limit:2}
+  private kugouAttempts=0
+  private skipKugou=false
+  private currentKugou:InternalKugouSnapshot|null=null
+  private queueKugou=new Map<string,InternalKugouSnapshot>()
   private rateWaits=0
   private automatic=false
   private pass=new Set<string>()
@@ -97,11 +117,13 @@ export class PlayerController {
           artist:item.artist,
           collectionName:item.collectionName,
           durationMs:item.durationMs??null,
-          ...(this.historyContext.has(item.id)?{historyNow:this.historyContext.get(item.id)!}:{})
+          ...(this.historyContext.has(item.id)?{historyNow:this.historyContext.get(item.id)!}:{}),
+          ...(this.queueKugou.has(item.id)?{kugouSnapshot:this.queueKugou.get(item.id)!}:{})
         })),
         currentId:this.state.currentId,
         positionMs:0,
         durationMs:this.state.durationMs,
+        currentKugou:this.currentKugou,
         now:this.state.now?{
           title:this.state.now.title,
           artist:this.state.now.artist,
@@ -113,6 +135,9 @@ export class PlayerController {
           collectionName:this.state.now.collectionName,
           binding:this.state.now.binding,
           source:this.state.now.source,
+          ...(this.state.now.sourceKind?{sourceKind:this.state.now.sourceKind}:{}),
+          ...(this.state.now.downloadable!==undefined?{downloadable:this.state.now.downloadable}:{}),
+          ...(this.state.now.catalogDurationMs!==undefined?{catalogDurationMs:this.state.now.catalogDurationMs}:{}),
           candidate:this.state.now.candidate,
           localId:this.state.now.localId,
           localStamp:this.state.now.localStamp
@@ -129,12 +154,15 @@ export class PlayerController {
       for(const item of saved.queue){
         if(!item||typeof item!=='object'||typeof item.id!=='string'||!item.target||typeof item.target!=='object'||typeof item.target.kind!=='string')continue
         try{item.target=validatePlaybackTarget(item.target)}catch{continue}
+        const savedSnap=validKugouSnapshot(item.kugouSnapshot)
+        if(savedSnap)this.queueKugou.set(item.id,savedSnap)
         const context=item.historyNow
         if(context&&typeof context==='object'&&typeof context.title==='string'){
           const sameCandidate=item.target.kind==='candidate'&&context.candidate&&
             context.candidate.providerId===item.target.candidate.providerId&&context.candidate.sourceId===item.target.candidate.sourceId&&context.candidate.trackId===item.target.candidate.trackId
           const sameLocal=item.target.kind==='local'&&context.localId===item.target.localId
-          if(sameCandidate||sameLocal){
+          const sameKugou=Boolean(savedSnap&&context.sourceKind==='kugou')
+          if(sameCandidate||sameLocal||sameKugou){
             if(sameCandidate)this.sources.rememberSnapshot(context.candidate!)
             this.historyContext.set(item.id,structuredClone(context))
           }
@@ -143,7 +171,7 @@ export class PlayerController {
         try{
           meta=this.sources.describe(item.target)
         }catch{
-          if(item.target.kind==='original'||item.target.kind==='local')continue
+          if(!savedSnap&&(item.target.kind==='original'||item.target.kind==='local'))continue
           meta={
             title:typeof item.title==='string'?item.title:'未知曲目',
             artist:typeof item.artist==='string'?item.artist:null,
@@ -160,6 +188,7 @@ export class PlayerController {
       this.state.queue=restoredQueue
       const currentEntry=(typeof saved.currentId==='string'&&restoredQueue.find(e=>e.id===saved.currentId))||restoredQueue[0]
       this.state.currentId=currentEntry?.id??null
+      this.currentKugou=validKugouSnapshot(saved.currentKugou)??(currentEntry?this.queueKugou.get(currentEntry.id)??null:null)
       const durationMs=typeof saved.durationMs==='number'&&Number.isFinite(saved.durationMs)?saved.durationMs:(currentEntry?.durationMs??null)
       this.state.durationMs=durationMs
       this.state.positionMs=0
@@ -185,6 +214,9 @@ export class PlayerController {
             ...(saved.now.localStamp?{localStamp:saved.now.localStamp}:{}),
             binding:saved.now.binding||'direct',
             source:saved.now.source||'上次播放',
+            ...(saved.now.sourceKind?{sourceKind:saved.now.sourceKind}:{}),
+            ...(saved.now.downloadable!==undefined?{downloadable:saved.now.downloadable}:{}),
+            ...(saved.now.catalogDurationMs!==undefined?{catalogDurationMs:saved.now.catalogDurationMs}:{}),
             format:null,
             returnedBitrateKbps:null,
             verifiedBitrateKbps:null,
@@ -222,19 +254,20 @@ export class PlayerController {
   }
   private clock():number{return(this.options.now??Date.now)()}
   snapshot():PlayerState{return structuredClone(this.state)}
+  currentKugouSnapshot():InternalKugouSnapshot|null{return this.currentKugou?{...this.currentKugou}:null}
   locateCurrentTrack(collectionId:string):CurrentTrackLocation{
     const current=this.current()
     if(!current||this.db.currentAccountKey()!==this.accountKey)return{currentId:null,position:null}
     const reference=current.target.kind==='original'?current.target.reference:null
     if(reference?.collectionId===collectionId&&this.signatures.get(current.id)===this.db.originalSignature(reference)&&this.db.getOriginal(reference))return{currentId:current.id,position:reference.position}
     const now=this.state.now??this.historyContext.get(current.id)??null
-    const identity=this.sources.identity(current.target,now,this.overrides.get(current.id))
+    const identity=this.sources.identity(current.target,now,this.overrides.get(current.id),this.currentKugou??this.queueKugou.get(current.id)??null)
     const preferred=now?.reference?.collectionId===collectionId?now.reference.position:undefined
     return{currentId:current.id,position:this.db.findPlaybackPosition(collectionId,identity,preferred)}
   }
   private emit():void{
     const now=this.state.now
-    this.state.qualityWarning=now?.candidate?qualityWarning(this.state.selectedQuality,inferAudioQuality({format:now.format,qualityCode:now.qualityCode,bitrate:now.returnedBitrateKbps,verifiedBitrate:now.verifiedBitrateKbps})):null
+    this.state.qualityWarning=(now?.candidate||now?.sourceKind==='kugou')?qualityWarning(this.state.selectedQuality,inferAudioQuality({format:now.format,qualityCode:now.qualityCode,bitrate:now.returnedBitrateKbps,verifiedBitrate:now.verifiedBitrateKbps})):null
     this.changed(this.snapshot())
   }
   private clearTimer():void{if(this.timer)clearTimeout(this.timer);this.timer=null}
@@ -269,6 +302,7 @@ export class PlayerController {
     this.flushHistory();this.saveSession();this.generation++;this.release();const mode=this.state.mode,revision=this.state.historyRevision+1
     this.state={...emptyPlayer(),mode,historyRevision:revision,selectedQuality:this.db.getPreferences().defaultPlaybackQuality};this.accountKey=key
     this.qualities.clear()
+    this.currentKugou=null;this.queueKugou.clear();this.kugouAttempts=0;this.skipKugou=false
     this.overrides.clear();this.signatures.clear();this.historyContext.clear();this.shuffleVisited.clear();this.navigation=[];this.navigationIndex=-1;this.history=null
     this.restoreSession()
     this.emit()
@@ -309,7 +343,7 @@ export class PlayerController {
         if(this.state.now?.localId||current.target.kind==='local')throw new PlayerError('LOCAL_QUALITY_FIXED')
         if(this.state.selectedQuality===command.quality&&this.state.media)break
         this.qualities.set(current.id,command.quality);this.state.selectedQuality=command.quality
-        this.flushHistory();this.release();this.generation++;this.attempts={used:0,limit:qualityFallbacks(command.quality).length};this.rateWaits=0;this.automatic=false
+        this.flushHistory();this.release();this.generation++;this.attempts={used:0,limit:qualityFallbacks(command.quality).length};this.kugouAttempts=0;this.skipKugou=false;this.rateWaits=0;this.automatic=false
         this.state.phase='resolving';this.state.reason=null;this.state.retryAt=null;this.state.qualityWarning=null
         this.lastPosition=this.state.positionMs;this.lastProgressAt=this.clock();this.state.seekToMs=this.state.positionMs;this.state.seekSerial++
         this.emit();void this.resolveCurrent(false,false);break
@@ -322,8 +356,8 @@ export class PlayerController {
       case'queue_remove':{
         const index=this.state.queue.findIndex(item=>item.id===command.id);if(index<0)break
         const wasCurrent=this.state.currentId===command.id,wanted=this.state.desiredPlaying
-        this.state.queue.splice(index,1);this.overrides.delete(command.id);this.signatures.delete(command.id);this.historyContext.delete(command.id);this.qualities.delete(command.id)
-        if(wasCurrent){this.flushHistory();this.generation++;this.release();const next=this.state.queue[index]??this.state.queue[0];if(next&&wanted)this.begin(next,true);else{this.state.currentId=null;this.state.now=null;this.state.positionMs=0;this.state.durationMs=null;this.state.desiredPlaying=false;this.state.phase='idle';this.emit()}}
+        this.state.queue.splice(index,1);this.overrides.delete(command.id);this.signatures.delete(command.id);this.historyContext.delete(command.id);this.qualities.delete(command.id);this.queueKugou.delete(command.id)
+        if(wasCurrent){this.currentKugou=null;this.flushHistory();this.generation++;this.release();const next=this.state.queue[index]??this.state.queue[0];if(next&&wanted)this.begin(next,true);else{this.state.currentId=null;this.state.now=null;this.state.positionMs=0;this.state.durationMs=null;this.state.desiredPlaying=false;this.state.phase='idle';this.emit()}}
         else this.emit();break
       }
       case'choose':{
@@ -357,11 +391,12 @@ export class PlayerController {
     const keep=new Set(queue.map(item=>item.id));for(const id of this.overrides.keys())if(!keep.has(id))this.overrides.delete(id);for(const id of this.signatures.keys())if(!keep.has(id))this.signatures.delete(id)
     for(const id of this.historyContext.keys())if(!keep.has(id))this.historyContext.delete(id)
     for(const id of this.qualities.keys())if(!keep.has(id))this.qualities.delete(id)
+    for(const id of this.queueKugou.keys())if(!keep.has(id))this.queueKugou.delete(id)
     const entry=queue[index];if(entry)this.begin(entry,automatic)
   }
   private control(action:'resume'|'pause'|'next'|'previous'|'stop'):void{
     if(action==='stop'){
-      this.flushHistory();this.generation++;this.release();this.state.phase='idle';this.state.desiredPlaying=false;this.state.currentId=null;this.state.now=null;this.state.positionMs=0;this.state.durationMs=null;this.state.reason=null;this.state.retryAt=null;this.emit();return
+      this.flushHistory();this.currentKugou=null;this.kugouAttempts=0;this.skipKugou=false;this.generation++;this.release();this.state.phase='idle';this.state.desiredPlaying=false;this.state.currentId=null;this.state.now=null;this.state.positionMs=0;this.state.durationMs=null;this.state.reason=null;this.state.retryAt=null;this.emit();return
     }
     if(action==='pause'){
       this.state.desiredPlaying=false;this.clearTimer()
@@ -407,14 +442,14 @@ export class PlayerController {
       this.begin(entry,false,force,false)
       return
     }
-    this.flushHistory();this.release();this.generation++;this.attempts={used:0,limit:qualityFallbacks(this.state.selectedQuality).length};this.rateWaits=0;this.automatic=false
+    this.flushHistory();this.release();this.generation++;this.attempts={used:0,limit:qualityFallbacks(this.state.selectedQuality).length};this.kugouAttempts=0;this.skipKugou=false;this.rateWaits=0;this.automatic=false
     this.pass.clear();this.state.skipped=[];this.lastPosition=this.state.positionMs;this.lastProgressAt=this.clock()
     this.state.currentId=entry.id;this.state.phase='resolving';this.state.desiredPlaying=true;this.state.seekToMs=this.state.positionMs;this.state.seekSerial++;this.state.reason=null;this.state.retryAt=null
     this.emit();void this.resolveCurrent(force,recovery)
   }
   private begin(entry:QueueEntry,automatic:boolean,force=false,recordNavigation=true):void{
     this.flushHistory();this.release();this.generation++;this.state.selectedQuality=this.qualities.get(entry.id)??this.db.getPreferences().defaultPlaybackQuality;this.state.qualityWarning=null
-    this.attempts={used:0,limit:qualityFallbacks(this.state.selectedQuality).length};this.rateWaits=0;this.automatic=automatic
+    this.attempts={used:0,limit:qualityFallbacks(this.state.selectedQuality).length};this.kugouAttempts=0;this.skipKugou=false;this.currentKugou=this.queueKugou.get(entry.id)??null;this.rateWaits=0;this.automatic=automatic
     if(!automatic){this.pass.clear();this.state.skipped=[]}
     this.history=null;this.historyStarted=false;this.coverage=[];this.lastPosition=0;this.lastProgressAt=this.clock();this.lastHistorySave=0
     this.state.currentId=entry.id;this.state.now=null;this.state.phase='resolving';this.state.desiredPlaying=true;this.state.positionMs=0;this.state.durationMs=null;this.state.seekToMs=0;this.state.seekSerial++;this.state.reason=null;this.state.retryAt=null
@@ -425,10 +460,12 @@ export class PlayerController {
     const epoch=this.generation,entry=this.current();if(!entry)return
     try{
       const context=this.historyContext.get(entry.id)
+      const savedKugou=this.queueKugou.get(entry.id)??null
       if(context?.localId&&!this.sources.localMatches(context))throw new PlayerError('LOCAL_FILE_MISSING')
-      if(entry.target.kind==='original'&&this.signatures.get(entry.id)!==this.db.originalSignature(entry.target.reference))throw new PlayerError('TRACK_CHANGED')
-      const resolved=await this.sources.resolve(entry.target,{attempts:this.attempts,quality:this.state.selectedQuality,force,recovery,override:this.overrides.get(entry.id),isCurrent:()=>epoch===this.generation})
+      if(entry.target.kind==='original'&&!(savedKugou&&context)&&this.signatures.get(entry.id)!==this.db.originalSignature(entry.target.reference))throw new PlayerError('TRACK_CHANGED')
+      const resolved=await this.sources.resolve(entry.target,{attempts:this.attempts,quality:this.state.selectedQuality,force,recovery,override:this.overrides.get(entry.id),isCurrent:()=>epoch===this.generation,skipKugou:this.skipKugou,kugouSnapshot:savedKugou})
       if(epoch!==this.generation)return
+      if(resolved.kugouSnapshot){this.currentKugou=resolved.kugouSnapshot;this.queueKugou.set(entry.id,resolved.kugouSnapshot)}else{this.currentKugou=null}
       if(context)resolved.now={...resolved.now,title:context.title,artist:context.artist,album:context.album,version:context.version,reference:context.reference,original:context.original,collectionName:context.collectionName,binding:context.binding,expectedDurationMs:resolved.now.expectedDurationMs??context.observedDurationMs??null}
       const media=this.media.register(resolved.stream)
       this.state.now=resolved.now;this.state.media=media;this.state.phase=this.state.desiredPlaying?'loading':'paused';this.state.reason=null;this.state.retryAt=null
@@ -455,8 +492,20 @@ export class PlayerController {
     if(event.durationMs!==null){
       this.state.durationMs=event.durationMs
       if(this.state.now)this.state.now.observedDurationMs=event.durationMs
-      const expected=this.state.now?.expectedDurationMs
-      if(expected!=null&&Math.abs(event.durationMs-expected)>2000){const candidate=this.state.now?.candidate??null;this.release();this.sources.invalidate(candidate);this.failed(new PlayerError('MEDIA_DURATION_MISMATCH',true));return}
+      if(this.state.now?.sourceKind==='kugou'){
+        const expected=this.state.now.expectedDurationMs
+        const catalog=this.state.now.catalogDurationMs??null
+        const isTrial=event.durationMs<=65_000&&catalog!==null&&catalog>90_000
+        const badResourceDur=expected!=null&&Math.abs(event.durationMs-expected)>2000
+        if(isTrial||badResourceDur){
+          if(this.currentKugou)this.sources.invalidateKey('kugou:'+this.currentKugou.hash.toLowerCase())
+          this.mediaFailed(new PlayerError('MEDIA_DURATION_MISMATCH',true))
+          return
+        }
+      }else{
+        const expected=this.state.now?.expectedDurationMs
+        if(expected!=null&&Math.abs(event.durationMs-expected)>2000){const candidate=this.state.now?.candidate??null;this.release();this.sources.invalidate(candidate);this.failed(new PlayerError('MEDIA_DURATION_MISMATCH',true));return}
+      }
     }
     const quality=this.media.quality(event.id)
     if(quality&&this.state.now){this.state.now.format=quality.format;this.state.now.verifiedBitrateKbps=quality.bitrateKbps}
@@ -464,10 +513,14 @@ export class PlayerController {
       case'metadata':this.state.phase=this.state.desiredPlaying?'loading':'paused';this.saveSession();break
       case'playing':{
         if(!this.state.desiredPlaying)return
-        this.clearTimer();this.pausedAt=null;this.attempts={used:0,limit:qualityFallbacks(this.state.selectedQuality).length};this.rateWaits=0
+        this.clearTimer();this.pausedAt=null;this.attempts={used:0,limit:qualityFallbacks(this.state.selectedQuality).length};this.kugouAttempts=0;this.rateWaits=0
         this.state.phase='playing';this.state.reason=null;this.pass.clear();this.shuffleVisited.add(this.state.currentId!)
-        const current=this.current();if(current?.target.kind==='original')this.db.clearIssue(current.target.reference)
+        const current=this.current()
+        let catalogChanged=false
+        if(current?.target.kind==='original'&&this.db.clearIssue(current.target.reference))catalogChanged=true
+        if(this.state.now?.sourceKind==='kugou'&&this.currentKugou){this.db.markKugouPlayable(this.currentKugou.hash);catalogChanged=true}
         if(!this.historyStarted&&this.state.now&&current){this.historyStarted=true;this.history={id:randomUUID(),at:new Date(this.clock()).toISOString(),target:structuredClone(current.target),now:structuredClone(this.state.now),playedMs:0,completed:false};this.revision();this.flushHistory()}
+        else if(catalogChanged)this.revision()
         this.lastPosition=event.positionMs;this.lastProgressAt=this.clock();this.saveSession();break
       }
       case'paused':if(!this.state.desiredPlaying){this.state.phase='paused';if(this.pausedAt===null)this.pausedAt=this.clock();this.clearTimer();this.flushHistory();this.saveSession()}break
@@ -501,6 +554,12 @@ export class PlayerController {
     if(error.code==='MEDIA_PLAY_BLOCKED'){this.state.desiredPlaying=false;this.state.phase='paused';if(this.pausedAt===null)this.pausedAt=this.clock();this.state.reason=playerMessage(error);this.clearTimer();this.emit();return}
     if(!this.state.desiredPlaying&&this.state.phase==='paused'){
       this.flushHistory();this.release();this.generation++;this.state.reason=null;this.saveSession();this.emit();return
+    }
+    if(this.currentKugou&&this.kugouAttempts<2){
+      this.kugouAttempts++
+      if(this.state.now?.fromCache||error.code==='MEDIA_DURATION_MISMATCH')this.sources.invalidateKey('kugou:'+this.currentKugou.hash.toLowerCase())
+      if(this.kugouAttempts>=2)this.skipKugou=true
+      this.release();this.generation++;this.state.phase='resolving';this.state.reason='正在重新获取播放资源…';this.emit();void this.resolveCurrent(true,true);return
     }
     if(this.state.now?.candidate&&this.attempts.used<this.attempts.limit){
       const candidate=this.state.now.candidate;if(this.state.now.fromCache||error.code==='MEDIA_DURATION_MISMATCH')this.sources.invalidate(candidate)
@@ -541,15 +600,25 @@ export class PlayerController {
   private flushHistory():void{
     if(!this.history)return
     if(this.state.now)this.history.now=structuredClone(this.state.now)
-    this.db.addHistory(this.history,this.accountKey);this.lastHistorySave=this.clock()
+    this.db.addHistory(this.history,this.accountKey,this.currentKugou);this.lastHistorySave=this.clock()
   }
   clearHistory():void{this.history=null;this.historyStarted=true;this.db.clearHistory();this.revision();this.emit()}
   libraryChanged():void{this.revision();this.saveSession();this.emit()}
   private historyEntry(id:string):QueueEntry{
-    const history=this.db.getHistoryEntry(id);if(!history)throw new PlayerError('TRACK_NOT_FOUND')
+    const internal=this.db.getInternalHistoryEntry(id);if(!internal)throw new PlayerError('TRACK_NOT_FOUND')
+    const history=internal.entry,kugouSnapshot=internal.kugouSnapshot
     let target:PlaybackTarget|null=null
     if(history.now.candidate){this.sources.rememberSnapshot(history.now.candidate);target={kind:'candidate',candidate:{providerId:history.now.candidate.providerId,sourceId:history.now.candidate.sourceId,trackId:history.now.candidate.trackId}}}
     else if(history.now.localId){if(!this.sources.localMatches(history.now))throw new PlayerError('LOCAL_FILE_MISSING');target={kind:'local',localId:history.now.localId}}
+    if(kugouSnapshot){
+      let entry:QueueEntry
+      try{entry=this.makeEntry(history.target)}
+      catch{entry={id:randomUUID(),target:structuredClone(history.target),title:history.now.title,artist:history.now.artist,collectionName:history.now.collectionName,durationMs:history.now.observedDurationMs??history.now.expectedDurationMs}}
+      Object.assign(entry,{title:history.now.title,artist:history.now.artist,collectionName:history.now.collectionName,durationMs:history.now.observedDurationMs??history.now.expectedDurationMs})
+      this.queueKugou.set(entry.id,kugouSnapshot)
+      this.historyContext.set(entry.id,structuredClone(history.now))
+      return entry
+    }
     const entry=this.makeEntry(target??history.target)
     if(target){
       Object.assign(entry,{title:history.now.title,artist:history.now.artist,collectionName:history.now.collectionName,durationMs:history.now.observedDurationMs??history.now.expectedDurationMs})

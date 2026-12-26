@@ -1,4 +1,4 @@
-import type { MusicDatabase } from '../database.ts'
+import type { InternalKugouSnapshot, MusicDatabase } from '../database.ts'
 import type { GdNeteaseAdapter } from './gd.ts'
 import type { CandidateId } from '../../shared/music.ts'
 import { candidateKey } from '../../shared/music.ts'
@@ -9,7 +9,7 @@ import { CoverImageStore, kugouCoverMetadata } from './covers.ts'
 import type { ImageSanitizer } from './covers.ts'
 import { PublicHttpClient, checkedPublicUrl } from './http.ts'
 import { SourceError } from './errors.ts'
-import { emptyLyrics } from './lyrics.ts'
+import { emptyLyrics, parseKugouLyrics } from './lyrics.ts'
 
 export interface ArtworkSource {
   identity: string
@@ -30,10 +30,14 @@ export class TrackMetadataService {
   private active = 0
   private queue: MetadataJob[] = []
   private pending = new Map<string, { promise: Promise<unknown>; job: MetadataJob }>()
+  private kugouSnapshotProvider: (() => InternalKugouSnapshot | null) | undefined
   private closed = false
-  constructor(db: MusicDatabase, adapter: GdNeteaseAdapter, directory: string, sanitize: ImageSanitizer, http = new PublicHttpClient()) {
-    this.db = db; this.adapter = adapter; this.http = http
+  constructor(db: MusicDatabase, adapter: GdNeteaseAdapter, directory: string, sanitize: ImageSanitizer, http = new PublicHttpClient(), kugouSnapshotProvider?: () => InternalKugouSnapshot | null) {
+    this.db = db; this.adapter = adapter; this.http = http; this.kugouSnapshotProvider = kugouSnapshotProvider
     this.images = new CoverImageStore(directory, sanitize, http, 256 * 1024 * 1024)
+  }
+  setKugouSnapshotProvider(provider: (() => InternalKugouSnapshot | null) | undefined): void {
+    this.kugouSnapshotProvider = provider
   }
   close(): void { this.closed = true }
   readArtwork(key: string): Buffer | null { return this.images.read(key) }
@@ -125,6 +129,65 @@ export class TrackMetadataService {
       }
     })
   }
+  private kugouLyrics(hash: string, durationMs: number | null): Promise<TrackLyrics> {
+    if (this.closed) return Promise.resolve(emptyLyrics())
+    const key = 'kugou:' + hash.toLowerCase()
+    const cached = this.db.getSourceCache<TrackLyrics>('kugou-lyrics', key) ?? this.db.getSourceCache<TrackLyrics>('kugou-lyrics-error', key)
+    if (cached) return Promise.resolve(cached)
+    return this.schedule('kugou-lyrics:' + key, 0, async () => {
+      if (this.closed) return emptyLyrics()
+      try {
+        const searchUrl = new URL('https://krcs.kugou.com/search')
+        searchUrl.search = new URLSearchParams({
+          ver: '1',
+          man: 'yes',
+          client: 'mobi',
+          hash: hash.toUpperCase(),
+          ...(durationMs && durationMs > 0 ? { duration: String(Math.round(durationMs)) } : {})
+        }).toString()
+        const searchBody = await this.http.json(searchUrl.href, 'kugou')
+        const candidates = searchBody && typeof searchBody === 'object' && !Array.isArray(searchBody)
+          ? (searchBody as Record<string, unknown>).candidates
+          : null
+        const validCandidates = Array.isArray(candidates)
+          ? candidates.filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object' && typeof (item as Record<string, unknown>).id === 'string' && typeof (item as Record<string, unknown>).accesskey === 'string'))
+          : []
+        let best = validCandidates[0]
+        if (validCandidates.length > 1 && durationMs && durationMs > 0) {
+          let bestDiff = Infinity
+          for (const candidate of validCandidates) {
+            const rawDuration = Number(candidate.duration)
+            if (Number.isFinite(rawDuration) && rawDuration > 0) {
+              const diff = Math.abs(rawDuration - durationMs)
+              if (diff < bestDiff) { bestDiff = diff; best = candidate }
+            }
+          }
+        }
+        if (!best) {
+          const none = emptyLyrics()
+          if (!this.closed) this.db.setSourceCache('kugou-lyrics', key, none, DAY)
+          return none
+        }
+        const downloadUrl = new URL('https://krcs.kugou.com/download')
+        downloadUrl.search = new URLSearchParams({
+          ver: '1',
+          client: 'pc',
+          fmt: 'lrc',
+          id: String(best.id),
+          accesskey: String(best.accesskey)
+        }).toString()
+        const downloadBody = await this.http.json(downloadUrl.href, 'kugou')
+        const lyrics = parseKugouLyrics(downloadBody)
+        if (!this.closed) this.db.setSourceCache('kugou-lyrics', key, lyrics, lyrics.state === 'unavailable' ? DAY : 365 * DAY)
+        return lyrics
+      } catch (error) {
+        const retryAt = Math.max(Date.now() + 30_000, error instanceof SourceError ? error.retryAt ?? 0 : 0)
+        const lyrics = { ...emptyLyrics('error', '暂未获取到歌词，请稍后重试。'), retryAt }
+        if (!this.closed) this.db.setSourceCache('kugou-lyrics-error', key, lyrics, retryAt - Date.now())
+        return lyrics
+      }
+    })
+  }
   async current(player: PlayerState): Promise<CurrentTrackMetadata | null> {
     const identity = currentMetadataIdentity(player), now = player.now
     if (!player.currentId || !now || !identity || this.closed) return null
@@ -133,6 +196,22 @@ export class TrackMetadataService {
     const original = reference ? this.db.getTrackArtworkSource(reference) : null
     if (now.localId || original?.identity.startsWith('local:') && !now.candidate || entry?.target.kind === 'local') {
       return { currentId: player.currentId, identity, artworkUrl: null, lyrics: emptyLyrics('unavailable', '本地音频暂不提供在线歌词。') }
+    }
+    if (now.sourceKind === 'kugou') {
+      const snapshot = this.kugouSnapshotProvider?.() ?? null
+      const hash = snapshot?.hash ? snapshot.hash.toUpperCase() : original?.hash ?? null
+      const source: ArtworkSource = {
+        identity: hash ? 'kugou:' + hash : (original?.identity ?? identity),
+        candidate: null,
+        hash,
+        coverUrl: original?.coverUrl ?? null
+      }
+      const durationMs = snapshot?.catalogDurationMs ?? now.catalogDurationMs ?? now.expectedDurationMs ?? null
+      const [artworkUrl, lyrics] = await Promise.all([
+        this.artwork(source, true),
+        snapshot?.hash ? this.kugouLyrics(snapshot.hash, durationMs) : Promise.resolve(emptyLyrics())
+      ])
+      return this.closed ? null : { currentId: player.currentId, identity, artworkUrl, lyrics }
     }
     const candidate = now.candidate ?? (entry?.target.kind === 'candidate' ? entry.target.candidate : original?.candidate ?? null)
     const source: ArtworkSource = candidate ? {

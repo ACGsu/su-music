@@ -5,13 +5,14 @@ import type { AudioQuality } from './audio-quality.ts'
 import { validateAudioQuality } from './audio-quality.ts'
 
 export type PlaybackMode='sequence'|'shuffle'|'repeat_one'
-export type PlaybackTarget={kind:'original';reference:TrackReference}|{kind:'candidate';candidate:CandidateId}|{kind:'local';localId:string}
+export type PlaybackTarget={kind:'original';reference:TrackReference}|{kind:'candidate';candidate:CandidateId}|{kind:'kugou_search';id:string}|{kind:'local';localId:string}
 export interface QueueEntry {id:string;target:PlaybackTarget;title:string;artist:string|null;collectionName:string|null;durationMs:number|null}
 export interface PlaybackNow {
   title:string;artist:string|null;album:string|null;version:string|null;expectedDurationMs:number|null;observedDurationMs?:number
   reference:TrackReference|null;original:Track|null;collectionName:string|null;candidate:SourceCandidate|null;localId:string|null
   binding:'same'|'alternative'|'local'|'direct';source:string;localStamp?:string
   format:string|null;returnedBitrateKbps:number|null;verifiedBitrateKbps:number|null;qualityCode:number|null;fromCache:boolean
+  sourceKind?:'kugou'|'gd'|'local';downloadable?:boolean;catalogDurationMs?:number|null
 }
 export type PlayerPhase='idle'|'resolving'|'loading'|'playing'|'paused'|'waiting_retry'|'needs_review'|'error'|'ended'
 export interface PlayerState {
@@ -52,9 +53,10 @@ function plain(input:unknown,keys:string[]):Record<string,unknown>{
 }
 const id=(value:unknown):string=>{if(typeof value!=='string'||!value||value.length>128||!/^[-\w]+$/.test(value))throw new Error('INVALID_REQUEST');return value}
 export function validatePlaybackTarget(input:unknown):PlaybackTarget{
-  const value=plain(input,['kind','reference','candidate','localId'])
+  const value=plain(input,['kind','reference','candidate','localId','id'])
   if(value.kind==='original'&&Object.keys(value).length===2)return{kind:'original',reference:validateTrackReference(value.reference)}
   if(value.kind==='candidate'&&Object.keys(value).length===2)return{kind:'candidate',candidate:validateCandidateId(value.candidate)}
+  if(value.kind==='kugou_search'&&Object.keys(value).length===2&&typeof value.id==='string'&&/^kgs_[a-f0-9]{16}$/.test(value.id))return{kind:'kugou_search',id:value.id}
   if(value.kind==='local'&&Object.keys(value).length===2)return{kind:'local',localId:id(value.localId)}
   throw new Error('INVALID_REQUEST')
 }

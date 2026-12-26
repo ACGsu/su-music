@@ -1,12 +1,84 @@
 <script setup lang="ts">
-import { ref } from 'vue'
-import type { AccountState } from '../../shared/account.ts'
+import { computed, ref, watch } from 'vue'
+import type { AccountState, KugouPlatform } from '../../shared/account.ts'
 import type { AppState, Result } from '../../shared/contracts.ts'
 
 const props = defineProps<{ state?: AccountState }>()
 const emit = defineEmits<{ changed: [state: AppState] }>()
 
 const busy = ref(false), error = ref(''), neteaseUidInput = ref('')
+const userPickedPlatform = ref(false)
+const selectedPlatform = ref<KugouPlatform>(props.state?.kugou?.platform ?? 'standard')
+
+const kugou = computed(() => props.state?.kugou ?? props.state)
+const kugouPhase = computed(() => kugou.value?.phase ?? 'logged_out')
+const kugouPlatform = computed<KugouPlatform>(() => kugou.value?.platform === 'concept' ? 'concept' : 'standard')
+const otherPlatform = computed<KugouPlatform>(() => kugouPlatform.value === 'concept' ? 'standard' : 'concept')
+const isAuthenticated = computed(() => kugouPhase.value === 'authenticated')
+const hasQr = computed(() => Boolean(props.state?.kugou?.qrImage || props.state?.qrImage))
+const qrPlatform = computed<KugouPlatform>(() =>
+  props.state?.kugou?.pendingPlatform || props.state?.kugou?.platform || selectedPlatform.value
+)
+const isSwitchingPlatform = computed(() => isAuthenticated.value && Boolean(props.state?.kugou?.pendingPlatform || hasQr.value))
+
+watch(
+  () => props.state?.kugou?.platform,
+  (platform) => {
+    if ((platform === 'standard' || platform === 'concept') && !userPickedPlatform.value) {
+      selectedPlatform.value = platform
+    }
+  },
+  { immediate: true }
+)
+
+function selectPlatform(platform: KugouPlatform): void {
+  userPickedPlatform.value = true
+  selectedPlatform.value = platform
+}
+
+const kugouHeading = computed(() => {
+  if (!isAuthenticated.value) return '酷狗账号'
+  return kugouPlatform.value === 'concept' ? '酷狗概念版' : '酷狗标准版'
+})
+
+const vip = computed(() => props.state?.kugou?.vip ?? null)
+const showVipSection = computed(() => isAuthenticated.value && (kugouPlatform.value === 'concept' || Boolean(vip.value)))
+
+const vipTypeText = computed(() => {
+  const v = vip.value
+  if (!v) return '待检查'
+  if (v.status === 'loading') return '正在查询…'
+  if (v.vipTypeLabel) return v.vipTypeLabel
+  return v.isVip ? '已生效' : '未生效'
+})
+
+const vipTodayText = computed(() => {
+  const v = vip.value
+  if (!v || v.claimedToday === null) return '待检查'
+  return v.claimedToday ? '今日已生效/已领取' : '今日待领取'
+})
+
+const vipClaimDisabled = computed(() => {
+  if (busy.value) return true
+  const v = vip.value
+  if (!v) return false
+  if (v.status === 'loading') return true
+  if (['claiming', 'already_claimed', 'claimed', 'risk_blocked'].includes(v.claimPhase)) return true
+  if (v.claimedToday === true) return true
+  return false
+})
+
+const vipClaimLabel = computed(() => {
+  const v = vip.value
+  if (v?.claimPhase === 'claiming') return '领取中…'
+  if (v?.claimPhase === 'risk_blocked') return '今日受限'
+  if (v?.claimedToday === true || v?.claimPhase === 'already_claimed' || v?.claimPhase === 'claimed') return '今日已生效'
+  return '领取每日 VIP'
+})
+
+const vipMessageWarning = computed(() =>
+  Boolean(vip.value?.claimPhase && ['risk_blocked', 'ambiguous', 'error', 'not_eligible'].includes(vip.value.claimPhase))
+)
 
 async function action(operation: () => Promise<Result<AppState>>): Promise<void> {
   if (busy.value) return; busy.value = true; error.value = ''
@@ -21,11 +93,19 @@ async function action(operation: () => Promise<Result<AppState>>): Promise<void>
   }
 }
 
-const login = () => action(() => window.suMusic.startLogin())
+const login = () => action(() => window.suMusic.startLogin(selectedPlatform.value))
+const switchKugouPlatform = () => {
+  const target = otherPlatform.value
+  userPickedPlatform.value = true
+  selectedPlatform.value = target
+  return action(() => window.suMusic.startLogin(target))
+}
 const cancel = () => action(() => window.suMusic.cancelLogin())
 const logout = () => action(() => window.suMusic.logout())
 const sync = () => action(() => window.suMusic.syncAccount())
 const cancelSync = () => action(() => window.suMusic.cancelSync())
+const refreshVip = () => action(() => window.suMusic.refreshKugouVip())
+const claimDailyVip = () => action(() => window.suMusic.claimDailyVip())
 
 const connectNetease = () => {
   const uid = neteaseUidInput.value.trim()
@@ -37,11 +117,21 @@ const cancelNeteaseSync = () => action(() => window.suMusic.cancelNeteaseSync())
 const logoutNetease = () => action(() => window.suMusic.logoutNetease())
 const switchProvider = (provider: 'kugou' | 'netease') => action(() => window.suMusic.switchAccount(provider))
 
+const scanPrompt = computed(() => qrPlatform.value === 'concept' ? '请用酷狗概念版扫码' : '请用酷狗标准版扫码')
+const scanDetail = computed(() => qrPlatform.value === 'concept'
+  ? '使用酷狗概念版扫描二维码，在手机核对并确认登录。'
+  : '使用酷狗标准版扫描二维码，在手机核对并确认登录。')
+
+function phaseText(phase: string): string {
+  if (phase === 'waiting_scan') return scanPrompt.value
+  return phaseCopy[phase] || phaseCopy.logged_out!
+}
+
 const phaseCopy: Record<string, string> = {
   logged_out: '尚未连接',
   stored_session: '正在恢复登录',
   creating_qr: '正在生成二维码',
-  waiting_scan: '请用标准版酷狗扫码',
+  waiting_scan: '请用酷狗标准版扫码',
   waiting_confirm: '请在手机确认登录',
   verifying: '正在核对账号',
   authenticated: '账号已连接',
@@ -104,7 +194,7 @@ const neteaseSyncCopy: Record<string, string> = {
       <div class="setting-row">
         <div>
           <h3>
-            酷狗标准版
+            {{ kugouHeading }}
             <span v-if="state?.activeProvider === 'kugou'" class="provider-active-badge">当前曲库</span>
           </h3>
           <p>{{ state?.kugou?.account?.nickname || state?.kugou?.cachedAccount?.nickname || state?.account?.nickname || state?.cachedAccount?.nickname || '连接你的账号，读取默认、自建及收藏歌单。' }}</p>
@@ -113,16 +203,17 @@ const neteaseSyncCopy: Record<string, string> = {
             <span v-if="!(state?.kugou?.account || state?.account)"> · 本地缓存</span>
           </p>
         </div>
-        <span class="status-label" data-login-phase>{{ phaseCopy[state?.kugou?.phase || state?.phase || 'logged_out'] }}</span>
+        <span class="status-label" data-login-phase>{{ phaseText(kugouPhase) }}</span>
       </div>
 
-      <div v-if="state?.kugou?.qrImage || state?.qrImage" class="qr-area">
+      <div v-if="hasQr" class="qr-area">
         <div class="qr-frame">
           <img :src="state?.kugou?.qrImage || state?.qrImage || ''" alt="酷狗扫码登录二维码" data-login-qr />
         </div>
         <div>
-          <h3>{{ phaseCopy[state?.kugou?.phase || state?.phase || 'logged_out'] }}</h3>
-          <p>使用标准版酷狗扫描二维码，在手机核对并确认登录。</p>
+          <h3>{{ isSwitchingPlatform ? scanPrompt : phaseText(kugouPhase) }}</h3>
+          <p>{{ scanDetail }}</p>
+          <p v-if="isSwitchingPlatform" class="source-note">扫码成功前保留当前登录。</p>
           <p v-if="state?.kugou?.qrDeadline || state?.qrDeadline">
             本机等待截止 {{ new Date(state?.kugou?.qrDeadline || state?.qrDeadline || 0).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }) }}
           </p>
@@ -133,7 +224,7 @@ const neteaseSyncCopy: Record<string, string> = {
       <p v-if="state?.kugou?.message || state?.message" class="inline-warning" role="status">{{ state?.kugou?.message || state?.message }}</p>
 
       <div class="account-actions">
-        <template v-if="(state?.kugou?.phase || state?.phase) === 'authenticated'">
+        <template v-if="isAuthenticated">
           <button
             class="button primary"
             :disabled="busy || ['reading_directory','reading_tracks','checking_directory'].includes((state?.kugou?.sync || state?.sync)?.phase || '')"
@@ -142,14 +233,90 @@ const neteaseSyncCopy: Record<string, string> = {
           >
             刷新歌单
           </button>
+          <button
+            class="button"
+            :disabled="busy || isSwitchingPlatform"
+            data-switch-kugou-platform
+            @click="switchKugouPlatform"
+          >
+            {{ otherPlatform === 'concept' ? '切换为概念版扫码' : '切换为标准版扫码' }}
+          </button>
           <button class="button" :disabled="busy" data-logout @click="logout">退出登录</button>
+          <span class="platform-switch-note">扫码成功前保留当前登录</span>
         </template>
-        <template v-else-if="!['creating_qr','verifying','stored_session'].includes(state?.kugou?.phase || state?.phase || '') && !(state?.kugou?.qrImage || state?.qrImage)">
+        <template v-else-if="!['creating_qr','verifying','stored_session'].includes(kugouPhase) && !hasQr">
+          <div class="segmented kugou-platform-select" role="group" aria-label="酷狗登录版本" data-kugou-platform-select>
+            <button
+              type="button"
+              :disabled="busy"
+              :aria-pressed="selectedPlatform === 'standard'"
+              @click="selectPlatform('standard')"
+            >
+              标准版 (1005)
+            </button>
+            <button
+              type="button"
+              :disabled="busy"
+              :aria-pressed="selectedPlatform === 'concept'"
+              @click="selectPlatform('concept')"
+            >
+              概念版 (3116)
+            </button>
+          </div>
           <button class="button primary" :disabled="busy" data-start-login @click="login">
             {{ (state?.kugou?.hasStoredSession || state?.hasStoredSession) ? '重新扫码登录' : '扫码登录' }}
           </button>
           <button v-if="state?.kugou?.hasStoredSession || state?.hasStoredSession" class="button" :disabled="busy" @click="logout">退出登录</button>
         </template>
+      </div>
+
+      <div v-if="showVipSection" class="kugou-vip-section" data-kugou-vip-section>
+        <div class="kugou-vip-header">
+          <div>
+            <h3>概念版 VIP 与每日福利</h3>
+            <p class="source-note">仅调用官方每日畅听福利接口；如遇风控请在官方 App 确认。</p>
+          </div>
+          <div class="kugou-vip-actions">
+            <button
+              class="button"
+              :disabled="busy || vip?.status === 'loading' || vip?.claimPhase === 'claiming'"
+              data-refresh-kugou-vip
+              @click="refreshVip"
+            >
+              刷新状态
+            </button>
+            <button
+              class="button primary"
+              :disabled="vipClaimDisabled"
+              data-claim-daily-vip
+              @click="claimDailyVip"
+            >
+              {{ vipClaimLabel }}
+            </button>
+          </div>
+        </div>
+        <p v-if="kugouPlatform === 'standard' && vip?.isVip" class="inline-warning" role="status" data-standard-vip-warning>
+          当前为标准版 (1005) 登录，播放直连走标准版权益；如需使用概念版 VIP 听歌，请点击上方「切换为概念版扫码」。
+        </p>
+        <dl class="kugou-vip-meta">
+          <div>
+            <dt>当前权益</dt>
+            <dd>{{ vipTypeText }}</dd>
+          </div>
+          <div>
+            <dt>到期时间</dt>
+            <dd>{{ vip?.expireAt || '—' }}</dd>
+          </div>
+          <div>
+            <dt>今日状态</dt>
+            <dd>{{ vipTodayText }}</dd>
+          </div>
+          <div>
+            <dt>上次检查</dt>
+            <dd>{{ vip?.lastCheckedAt ? new Date(vip.lastCheckedAt).toLocaleString('zh-CN') : '尚未检查' }}</dd>
+          </div>
+        </dl>
+        <p v-if="vip?.message" :class="vipMessageWarning ? 'inline-warning' : 'source-note'" role="status">{{ vip.message }}</p>
       </div>
 
       <div class="sync-status" v-if="(state?.kugou?.sync || state?.sync) && ((state?.kugou?.sync || state?.sync)!.phase !== 'idle' || (state?.kugou?.sync || state?.sync)!.lastSuccessAt)" data-sync-status>
@@ -245,7 +412,21 @@ const neteaseSyncCopy: Record<string, string> = {
 .account-sub-section{padding:16px 0;border-bottom:1px solid var(--line)}
 .netease-section{border-bottom:0}
 .account-number{font-size:11px;font-variant-numeric:tabular-nums}
-.account-actions{display:flex;flex-wrap:wrap;gap:10px;margin-top:18px}
+.account-actions{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-top:18px}
+.kugou-platform-select{flex:none}
+.kugou-platform-select>button{padding:7px 11px;min-height:37px}
+.platform-switch-note{font-size:11px;color:var(--muted)}
+.kugou-vip-section{margin-top:18px;padding:14px 16px;border:1px solid var(--line);border-left:3px solid var(--accent);background:var(--surface)}
+.kugou-vip-header{display:flex;align-items:flex-start;justify-content:space-between;gap:14px;flex-wrap:wrap}
+.kugou-vip-header h3{font-size:13px;color:var(--heading)}
+.kugou-vip-header .source-note{margin-top:4px;font-size:11px}
+.kugou-vip-actions{display:flex;gap:8px;flex-wrap:wrap;flex:none}
+.kugou-vip-actions .button{font-size:11px;padding:6px 12px;min-height:32px}
+.kugou-vip-meta{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:10px 16px;margin:14px 0 0;padding-top:12px;border-top:1px solid var(--line)}
+.kugou-vip-meta>div{min-width:0}
+.kugou-vip-meta dt{font-size:11px;color:var(--muted)}
+.kugou-vip-meta dd{margin:3px 0 0;font-size:12px;color:var(--heading);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.kugou-vip-section>.inline-warning,.kugou-vip-section>.source-note{margin:12px 0 0}
 .qr-area{display:flex;align-items:center;gap:24px;padding:22px 0;border-bottom:1px solid var(--line)}
 .qr-frame{width:196px;height:196px;flex:none;background:#fff;border:1px solid var(--line-light);padding:8px}
 .qr-frame img{display:block;width:100%;height:100%;image-rendering:pixelated}
@@ -259,5 +440,5 @@ const neteaseSyncCopy: Record<string, string> = {
 .provider-active-badge{font-size:10px;background:var(--accent);color:var(--on-accent);padding:2px 6px;margin-left:8px;font-weight:700;vertical-align:middle}
 .netease-connect-form{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:16px 0}
 .netease-connect-form input{background:var(--bg);border:1px solid var(--line-light);color:var(--heading);padding:8px 12px;min-width:240px;font-size:13px}
-@media(max-width:1100px){.qr-area{gap:18px}.qr-frame{width:176px;height:176px}}
+@media(max-width:1100px){.qr-area{gap:18px}.qr-frame{width:176px;height:176px}.kugou-vip-section{padding:12px 13px}}
 </style>

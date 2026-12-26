@@ -1,9 +1,12 @@
 import { createHash } from 'node:crypto'
 import type { MusicDatabase } from '../database.ts'
-import type { MatchResult, SourceCandidate, TrackReference, CandidateId, OnlineSearchRequest } from '../../shared/music.ts'
-import { candidateKey, validateCandidateId, validateQuery, validateTrackReference } from '../../shared/music.ts'
+import type { MatchResult, SourceCandidate, TrackReference, CandidateId, OnlineSearchRequest, OnlineSearchResult } from '../../shared/music.ts'
+import { candidateKey, validateCandidateId, validateOnlineSearchRequest, validateQuery, validateTrackReference } from '../../shared/music.ts'
 import { GdNeteaseAdapter } from './gd.ts'
 import { KugouShareImporter } from './share.ts'
+import { PublicHttpClient } from './http.ts'
+import { parseKugouSearchResponse } from './kugou-search.ts'
+import type { KugouSearchRecord } from './kugou-search.ts'
 import { SourceError } from './errors.ts'
 import { compareCandidate, matchCandidates, titleForms, titleIdentity } from './matching.ts'
 import { withoutAudioExtension } from '../../shared/track-name.ts'
@@ -12,18 +15,54 @@ export class MusicSourceService {
   private db: MusicDatabase
   private adapter: GdNeteaseAdapter
   private shares: KugouShareImporter
+  private http: PublicHttpClient
+  private kugouSession: (() => { active: boolean; platform: 'standard' | 'concept' | null }) | null = null
   private pending = new Map<string, Promise<MatchResult>>()
 
-  constructor(db: MusicDatabase, adapter: GdNeteaseAdapter, shares = new KugouShareImporter()) {
-    this.db = db; this.adapter = adapter; this.shares = shares
+  constructor(db: MusicDatabase, adapter: GdNeteaseAdapter, shares = new KugouShareImporter(), http = new PublicHttpClient()) {
+    this.db = db; this.adapter = adapter; this.shares = shares; this.http = http
+  }
+
+  setKugouSessionChecker(checker: () => { active: boolean; platform: 'standard' | 'concept' | null }): void {
+    this.kugouSession = checker
+  }
+
+  getKugouSearchRecord(id: string): KugouSearchRecord | null {
+    if (!/^kgs_[a-f0-9]{16}$/.test(id)) return null
+    return this.db.getSourceCache<KugouSearchRecord>('kugou-search-item', id)
+  }
+
+  rememberKugouSearchRecord(record: KugouSearchRecord): void {
+    this.db.setSourceCache('kugou-search-item', record.id, record, 7 * 86_400_000)
   }
 
   async importShare(link: string, name: string): Promise<ReturnType<MusicDatabase['getCollection']>> {
     return this.db.replaceSharedPlaylist(await this.shares.import(link, name))
   }
 
-  search(input: string | OnlineSearchRequest, force = false): ReturnType<GdNeteaseAdapter['search']> {
-    return this.adapter.search(input, force)
+  async search(input: string | OnlineSearchRequest, force = false): Promise<OnlineSearchResult> {
+    const req = validateOnlineSearchRequest(input)
+    const refresh = force || req.refresh
+    const kg = this.kugouSession?.()
+    if (kg?.active) {
+      const cacheKey = createHash('sha256').update(`${req.query}|${req.page}|${req.pageSize}`).digest('hex')
+      if (!refresh) {
+        const cached = this.db.getSourceCache<OnlineSearchResult>('kugou-search', cacheKey)
+        if (cached) return { ...cached, fromCache: true }
+      }
+      try {
+        const url = `https://songsearch.kugou.com/song_search_v2?keyword=${encodeURIComponent(req.query)}&page=${req.page}&pagesize=${req.pageSize}&platform=WebFilter`
+        const body = await this.http.json(url, 'kugou', 4 * 1024 * 1024)
+        const parsed = parseKugouSearchResponse(body, req.query, req.page, req.pageSize, kg.platform)
+        for (const item of parsed.records) this.rememberKugouSearchRecord(item)
+        this.db.setSourceCache('kugou-search', cacheKey, parsed.result, 10 * 60_000)
+        return parsed.result
+      } catch {
+        // Fall back to GD Netease search when Kugou search is temporarily unavailable.
+      }
+    }
+    const gd = await this.adapter.search(req, refresh)
+    return { ...gd, sourceKind: 'gd' }
   }
 
   searchLibrary(query: string): ReturnType<MusicDatabase['searchLibrary']> {

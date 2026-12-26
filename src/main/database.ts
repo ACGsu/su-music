@@ -14,7 +14,17 @@ import { catalogTitle, publicTrack } from '../shared/track-name.ts'
 import { compareCandidate, matchCandidates } from './music/matching.ts'
 import { candidateTrack, reconcileCatalogPositions } from './music/catalog.ts'
 import { extractKugouCover } from './account/library.ts'
+import type { KugouAudioMeta } from './account/protocol.ts'
 import type { ArtworkSource } from './music/metadata.ts'
+
+export interface InternalKugouSnapshot {
+  kind: 'kugou'
+  hash: string
+  albumId: string
+  albumAudioId: string
+  catalogDurationMs: number | null
+  platform: 'standard' | 'concept' | null
+}
 
 export const SCHEMA_VERSION = 8
 const MIGRATIONS: (string|((database:DatabaseSync)=>void))[] = [
@@ -68,7 +78,7 @@ interface SavedCatalogTrack {
   issue:{reason:string;at:string}|null
 }
 const signatureOf=(original:OriginalTrack):string=>createHash('sha256').update(JSON.stringify(original)).digest('hex')
-const PRESENTATION_SELECT=`SELECT t.*,c.name AS collection_name,c.kind,m.match_status,m.checked_at,m.original_signature AS match_signature,m.result_json,i.reason AS playback_reason
+const PRESENTATION_SELECT=`SELECT t.*,c.name AS collection_name,c.kind,c.provider,m.match_status,m.checked_at,m.original_signature AS match_signature,m.result_json,i.reason AS playback_reason
   FROM collection_tracks t JOIN collections c ON c.id=t.collection_id
   LEFT JOIN p1_matches m ON m.collection_id=t.collection_id AND m.position=t.position
   LEFT JOIN p3_issues i ON i.collection_id=t.collection_id AND i.position=t.position`
@@ -206,6 +216,22 @@ export class MusicDatabase {
     if(collection?.provider!=='kugou'||!original?.hash||!/^[a-f0-9]{32}$/i.test(original.hash))return undefined
     return 'kugou:'+original.hash.toLowerCase()
   }
+  getOriginalKugouMeta(reference:TrackReference,accountKey=this.currentAccountKey()):KugouAudioMeta|null{
+    const isSharedActive=(accountKey.startsWith('kg:')||accountKey.startsWith('ne:'))?1:0
+    const row=this.db.prepare('SELECT t.hash,t.duration_ms,t.raw_json,c.provider FROM collection_tracks t JOIN collections c ON c.id=t.collection_id WHERE (c.account_key=? OR (?=1 AND c.account_key=\'local\' AND c.kind=\'shared\')) AND t.collection_id=? AND t.position=?').get(accountKey,isSharedActive,reference.collectionId,reference.position)
+    if(!row||row.provider!=='kugou')return null
+    const rawHash=typeof row.hash==='string'?row.hash.trim().toLowerCase():''
+    if(!/^[a-f0-9]{32}$/.test(rawHash))return null
+    let raw:Record<string,unknown>={}
+    try{const parsed:unknown=JSON.parse(String(row.raw_json));if(parsed&&typeof parsed==='object'&&!Array.isArray(parsed))raw=parsed as Record<string,unknown>}catch{}
+    const cleanId=(value:unknown):string=>{if(value===null||value===undefined)return'';const s=String(value).trim();return /^\d{1,24}$/.test(s)?s:''}
+    const albumInfo=raw.albuminfo&&typeof raw.albuminfo==='object'&&!Array.isArray(raw.albuminfo)?raw.albuminfo as Record<string,unknown>:null
+    const albumId=cleanId(albumInfo?.id??raw.album_id??raw.albumId)
+    const albumAudioId=cleanId(raw.album_audio_id??raw.mixsongid??raw.mix_song_id)
+    const durationCandidate=row.duration_ms==null?Number(raw.timelen):Number(row.duration_ms)
+    const catalogDurationMs=Number.isFinite(durationCandidate)&&durationCandidate>0?Math.round(durationCandidate):null
+    return{hash:rawHash,albumId,albumAudioId,catalogDurationMs}
+  }
   findPlaybackPosition(collectionId:string,identity:PlaybackIdentity,preferredPosition?:number):number|null{
     const collection=this.getCollections().find(item=>item.id===collectionId)
     if(!collection)return null
@@ -222,7 +248,7 @@ export class MusicDatabase {
       const matches=Boolean(
         identity.local&&target?.kind==='local'&&target.localId===identity.local.id||
         identity.candidateKey&&candidate===identity.candidateKey||
-        identity.originalKey&&!binding&&!candidate&&collection.provider==='kugou'&&saved.original.hash&&
+        identity.originalKey&&!binding?.selected&&collection.provider==='kugou'&&saved.original.hash&&
           /^[a-f0-9]{32}$/i.test(saved.original.hash)&&'kugou:'+saved.original.hash.toLowerCase()===identity.originalKey
       )
       if(!matches)continue
@@ -284,7 +310,10 @@ export class MusicDatabase {
     if(!binding&&row.match_signature===signature&&row.result_json){
       try{const match=JSON.parse(String(row.result_json)) as MatchResult;ready=Boolean(match.automaticCandidate);if(ready)choice='matched'}catch{}
     }
-    return{...track,matchStatus:row.match_status==null?'unchecked':String(row.match_status) as MatchStatus,matchCheckedAt:row.checked_at==null?null:String(row.checked_at),playbackReady:ready,...(choice?{playbackChoice:choice}:{}),playbackIssue:issue}
+    const kgPlayable=!binding&&!ready&&!issue&&row.provider==='kugou'&&this.isKugouPlayable(original.hash)
+    if(kgPlayable){ready=true;choice='matched'}
+    const matchStatus:MatchStatus=row.match_status==null?(kgPlayable?'candidate_matched':'unchecked'):String(row.match_status) as MatchStatus
+    return{...track,matchStatus,matchCheckedAt:row.checked_at==null?null:String(row.checked_at),playbackReady:ready,...(choice?{playbackChoice:choice}:{}),playbackIssue:issue}
   }
   insertCollection(row: { id: string; name: string; kind: CollectionKind; provider: string; accountKey: string; sourceKey: string; subtype?: 'album'; order?: number; coverUrl?: string | null }): void {
     this.db.prepare('INSERT INTO collections(id,provider,account_key,source_key,name,kind,subtype,directory_order,cover_url) VALUES(?,?,?,?,?,?,?,?,?)')
@@ -627,12 +656,47 @@ export class MusicDatabase {
   }
   getLocalTracks():LocalTrack[]{return this.db.prepare('SELECT id FROM p3_local ORDER BY added_at DESC LIMIT 2000').all().map(row=>this.getLocal(String(row.id))!).map(({filename:_filename,size:_size,mtime:_mtime,...publicRecord})=>publicRecord)}
   removeLocal(id:string):void{this.db.prepare('DELETE FROM p3_local WHERE id=?').run(id)}
-  addHistory(entry:HistoryEntry,accountKey=this.currentAccountKey()):void{
-    this.db.prepare('INSERT INTO p3_history(id,at,account_key,value_json) VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET value_json=excluded.value_json').run(entry.id,entry.at,accountKey,JSON.stringify(entry))
+  private parseInternalKugouSnapshot(value:unknown):InternalKugouSnapshot|null{
+    if(!value||typeof value!=='object'||Array.isArray(value))return null
+    const obj=value as Record<string,unknown>
+    const hash=typeof obj.hash==='string'?obj.hash.trim().toLowerCase():''
+    if(obj.kind!=='kugou'||!/^[a-f0-9]{32}$/.test(hash))return null
+    const albumId=typeof obj.albumId==='string'&&/^\d{1,24}$/.test(obj.albumId)?obj.albumId:''
+    const albumAudioId=typeof obj.albumAudioId==='string'&&/^\d{1,24}$/.test(obj.albumAudioId)?obj.albumAudioId:''
+    const catalogDurationMs=typeof obj.catalogDurationMs==='number'&&Number.isFinite(obj.catalogDurationMs)&&obj.catalogDurationMs>0?Math.round(obj.catalogDurationMs):null
+    const platform=obj.platform==='standard'||obj.platform==='concept'?obj.platform:null
+    return{kind:'kugou',hash,albumId,albumAudioId,catalogDurationMs,platform}
+  }
+  private stripHistoryEntry(raw:unknown):HistoryEntry|null{
+    if(!raw||typeof raw!=='object'||Array.isArray(raw))return null
+    const obj=raw as Record<string,unknown>
+    if(!('_kugouSnapshot' in obj))return obj as unknown as HistoryEntry
+    const {_kugouSnapshot:_ignored,...publicEntry}=obj
+    return publicEntry as unknown as HistoryEntry
+  }
+  addHistory(entry:HistoryEntry,accountKey=this.currentAccountKey(),kugouSnapshot?:InternalKugouSnapshot|null):void{
+    let snapshot:InternalKugouSnapshot|null=kugouSnapshot??null
+    if(kugouSnapshot===undefined){
+      const existing=this.db.prepare('SELECT value_json FROM p3_history WHERE id=? AND account_key=?').get(entry.id,accountKey)
+      if(existing)try{snapshot=this.parseInternalKugouSnapshot((JSON.parse(String(existing.value_json)) as Record<string,unknown>)._kugouSnapshot)}catch{}
+    }
+    const stored=snapshot?{...entry,_kugouSnapshot:snapshot}:entry
+    this.db.prepare('INSERT INTO p3_history(id,at,account_key,value_json) VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET value_json=excluded.value_json').run(entry.id,entry.at,accountKey,JSON.stringify(stored))
     this.db.prepare('DELETE FROM p3_history WHERE id IN (SELECT id FROM p3_history WHERE account_key=? ORDER BY at DESC LIMIT -1 OFFSET 1000)').run(accountKey)
   }
-  getHistory():HistoryEntry[]{return this.db.prepare('SELECT value_json FROM p3_history WHERE account_key=? ORDER BY at DESC LIMIT 200').all(this.currentAccountKey()).flatMap(row=>{try{return[JSON.parse(String(row.value_json)) as HistoryEntry]}catch{return[]}})}
-  getAccountHistory(accountKey=this.currentAccountKey(),limit=1000):HistoryEntry[]{return this.db.prepare('SELECT value_json FROM p3_history WHERE account_key=? ORDER BY at DESC LIMIT ?').all(accountKey,Math.max(1,Math.min(1000,Math.floor(limit)))).flatMap(row=>{try{return[JSON.parse(String(row.value_json)) as HistoryEntry]}catch{return[]}})}
+  getHistory():HistoryEntry[]{return this.db.prepare('SELECT value_json FROM p3_history WHERE account_key=? ORDER BY at DESC LIMIT 200').all(this.currentAccountKey()).flatMap(row=>{try{const entry=this.stripHistoryEntry(JSON.parse(String(row.value_json)));return entry?[entry]:[]}catch{return[]}})}
+  getAccountHistory(accountKey=this.currentAccountKey(),limit=1000):HistoryEntry[]{return this.db.prepare('SELECT value_json FROM p3_history WHERE account_key=? ORDER BY at DESC LIMIT ?').all(accountKey,Math.max(1,Math.min(1000,Math.floor(limit)))).flatMap(row=>{try{const entry=this.stripHistoryEntry(JSON.parse(String(row.value_json)));return entry?[entry]:[]}catch{return[]}})}
+  getInternalHistoryEntry(id:string,accountKey=this.currentAccountKey()):{entry:HistoryEntry;kugouSnapshot:InternalKugouSnapshot|null}|null{
+    const row=this.db.prepare('SELECT value_json FROM p3_history WHERE id=? AND account_key=?').get(id,accountKey)
+    if(!row)return null
+    try{
+      const parsed:unknown=JSON.parse(String(row.value_json))
+      const entry=this.stripHistoryEntry(parsed)
+      if(!entry)return null
+      const kugouSnapshot=this.parseInternalKugouSnapshot((parsed as Record<string,unknown>)._kugouSnapshot)
+      return{entry,kugouSnapshot}
+    }catch{return null}
+  }
   getDailyCatalog(accountKey=this.currentAccountKey()):{collectionId:string;collectionName:string;collectionKind:CollectionKind;position:number;hash:string|null;title:string;artist:string|null;album:string|null;durationMs:number|null;playbackReady:boolean}[]{
     const isSharedActive=(accountKey.startsWith('kg:')||accountKey.startsWith('ne:'))?1:0
     return this.db.prepare(PRESENTATION_SELECT+" WHERE (c.account_key=? OR (?=1 AND c.account_key='local' AND c.kind='shared')) ORDER BY c.directory_order,t.position").all(accountKey,isSharedActive).map(row=>{
@@ -657,14 +721,26 @@ export class MusicDatabase {
     if(!this.getOriginal(reference))return
     this.db.prepare('INSERT INTO p3_issues(collection_id,position,reason,at) VALUES(?,?,?,?) ON CONFLICT(collection_id,position) DO UPDATE SET reason=excluded.reason,at=excluded.at').run(reference.collectionId,reference.position,reason.slice(0,500),new Date().toISOString())
   }
-  clearIssue(reference:TrackReference):void{this.db.prepare('DELETE FROM p3_issues WHERE collection_id=? AND position=?').run(reference.collectionId,reference.position)}
+  markKugouPlayable(hash:string):void{
+    const normalized=hash.trim().toLowerCase()
+    if(!/^[a-f0-9]{32}$/.test(normalized))return
+    this.setSourceCache('kugou-playable',normalized,true,365*86_400_000)
+  }
+  isKugouPlayable(hash:string|null|undefined):boolean{
+    if(typeof hash!=='string')return false
+    const normalized=hash.trim().toLowerCase()
+    if(!/^[a-f0-9]{32}$/.test(normalized))return false
+    return this.getSourceCache<boolean>('kugou-playable',normalized)===true
+  }
+  clearIssue(reference:TrackReference):boolean{return Number(this.db.prepare('DELETE FROM p3_issues WHERE collection_id=? AND position=?').run(reference.collectionId,reference.position).changes)>0}
   getIssues():ProblemTrack[]{
     const isSharedActive = (this.currentAccountKey().startsWith('kg:') || this.currentAccountKey().startsWith('ne:')) ? 1 : 0
-    const rows=this.db.prepare("SELECT t.collection_id,t.position,t.title,t.filename,c.name,m.match_status,i.reason FROM collection_tracks t JOIN collections c ON c.id=t.collection_id LEFT JOIN p1_matches m ON m.collection_id=t.collection_id AND m.position=t.position LEFT JOIN p3_issues i ON i.collection_id=t.collection_id AND i.position=t.position LEFT JOIN p3_choice choice ON choice.collection_id=t.collection_id AND choice.position=t.position WHERE (c.account_key=? OR (?=1 AND c.account_key='local' AND c.kind='shared')) AND (i.reason IS NOT NULL OR m.match_status IN ('needs_review','not_found') OR choice.slot='local') ORDER BY c.directory_order,t.position").all(this.currentAccountKey(), isSharedActive)
+    const rows=this.db.prepare("SELECT t.collection_id,t.position,t.hash,t.title,t.filename,c.name,c.provider,m.match_status,i.reason FROM collection_tracks t JOIN collections c ON c.id=t.collection_id LEFT JOIN p1_matches m ON m.collection_id=t.collection_id AND m.position=t.position LEFT JOIN p3_issues i ON i.collection_id=t.collection_id AND i.position=t.position LEFT JOIN p3_choice choice ON choice.collection_id=t.collection_id AND choice.position=t.position WHERE (c.account_key=? OR (?=1 AND c.account_key='local' AND c.kind='shared')) AND (i.reason IS NOT NULL OR m.match_status IN ('needs_review','not_found') OR choice.slot='local') ORDER BY c.directory_order,t.position").all(this.currentAccountKey(), isSharedActive)
     return rows.flatMap(row=>{
       const reference={collectionId:String(row.collection_id),position:Number(row.position)},binding=this.getBinding(reference)
       const local=binding?.target.kind==='local'?this.getLocal(binding.target.localId):null,missing=binding?.target.kind==='local'&&(!local||local.missing)
       if(!row.reason&&!missing&&binding)return[]
+      if(!row.reason&&!missing&&row.provider==='kugou'&&this.isKugouPlayable(row.hash==null?null:String(row.hash)))return[]
       if(!row.reason&&!missing&&row.match_status!=='needs_review'&&row.match_status!=='not_found')return[]
       return[{reference,title:String(row.title??row.filename??'标题待补充'),collectionName:String(row.name),reason:missing?'本地文件缺失或已改变':String(row.reason??(row.match_status==='not_found'?'原版暂不可用':'版本需要对照')),status:row.reason||missing?'error':String(row.match_status??'needs_review')}]
     }).slice(0,300)

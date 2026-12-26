@@ -9,6 +9,25 @@ export function validateAudioQuality(value: unknown): AudioQuality {
   return value as AudioQuality
 }
 export function qualityFallbacks(quality: AudioQuality): AudioQuality[] { return [...new Set<AudioQuality>([quality, 320, 128])] }
+export interface KugouQualityStep {
+  quality: AudioQuality
+  kugouParam: '128' | '320' | 'flac'
+  cacheQuality: AudioQuality
+}
+export function kugouQualityPlan(requested: AudioQuality): KugouQualityStep[] {
+  if (requested === 128) return [{ quality: 128, kugouParam: '128', cacheQuality: 128 }]
+  if (requested === 740 || requested === 999) {
+    return [
+      { quality: 740, kugouParam: 'flac', cacheQuality: 740 },
+      { quality: 320, kugouParam: '320', cacheQuality: 320 },
+      { quality: 128, kugouParam: '128', cacheQuality: 128 }
+    ]
+  }
+  return [
+    { quality: 320, kugouParam: '320', cacheQuality: 320 },
+    { quality: 128, kugouParam: '128', cacheQuality: 128 }
+  ]
+}
 export function qualityAtLeast(actual: AudioQuality | null, requested: AudioQuality): boolean {
   return actual !== null && AUDIO_QUALITIES.indexOf(actual) >= AUDIO_QUALITIES.indexOf(requested)
 }

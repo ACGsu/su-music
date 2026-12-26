@@ -4,6 +4,12 @@
 
 ## 当前基线
 
+- 0.6.1：接入酷狗双平台账号原曲 `hash` 直连音频播放、缓存、下载与公开 LRC 歌词（Option A，保留 SQLite schema v8 与既有 `p3_bindings`）：
+  - **酷狗直连 `/v5/url`：** 通过 `buildKugouRequest('song_url', ...)` 请求 `GET gateway.kugou.com/v5/url`（`x-router: trackercdn.kugou.com`、`pid=2`、`pidversion=3001`、`cmd=26`、`behavior=play`、会话自有平台 `appid`/`salt`、`key = md5(hash + salt + appid + mid + userid)`）；`kugouAudioHost` 仅放行窄白名单酷狗音频 CDN 并强制升级为 HTTPS。`kugouQualityPlan()` 将 `128→[128]`、`192/320→[320,128]`、`740/999→[740/flac,320,128]`（明文 FLAC 恒为 `740`，绝不使用 `999`）。`parseKugouSongUrl()` 对 `20018`/`20028`/`fail_process`（字符串或数组 `pkg`/`buy`）/非 `mp3|flac|wav`/`free_part=1`/短试听（`<=65s` 且目录时长 `>90s`）标记 `fatalForTrack: true` 立即终止降级重试；正常时长差（如 `203s` vs `223s`）允许播放。`KugouHttpTransport` 使用双通道串行优先级队列（`highQueue`: `song_url`/`vip_info`/`youth_day_vip`/`qr_key`/`qr_check`/`identity`；`normalQueue`: `directory`/`tracks`），保持 650ms 最小请求间隔。
+  - **共享解析与严格优先级：** `PlaybackSources`（`src/main/player/source.ts`）统一供播放与下载复用 `resolveKugouStream()`（缓存优先、离线可读、12s 超时、不占 GD 预算、不写 `p3_bindings`）。播放顺序：`override` > `local` > 手动 `chosen_by_user=1` > 酷狗缓存／`/v5/url` > GD 回退（复用既有 `chosen_by_user=0` 绑定）。播放器与下载分别持有内部 `kugouSnapshot`（不暴露 `kugouHash`/原始 URL/凭据到渲染器，`PlaybackNow` 仅增加安全字段 `sourceKind`、`downloadable`、`catalogDurationMs`），并将快照写入主进程会话与历史记录（公共历史 DTO 剥离 `_kugouSnapshot`）。`PlayerController` 针对酷狗放宽目录时长比较并保留试听／资源时长异常校验与有界恢复（重试酷狗 1 次后 `skipKugou=true` 回退 GD）。下载任务固定快照，禁止酷狗失败时静默跨源回退 GD；`PlayerBar.vue` 下载按钮按 `downloadable` 启用。
+  - **按音源匹配歌词：** 酷狗直连播放时使用原始封面（不受旧自动 GD 绑定影响）并经公开 `https://krcs.kugou.com`（无凭据、不占 GD 预算）拉取 `fmt=lrc` 原文歌词（按时长匹配最接近候选，当前版本不含译文，经 `parseKugouLyrics()` 解析并缓存于 `kugou-lyrics`）；GD 播放维持网易云歌词链路。
+  - **兼容边界：** 保留 SQLite schema v8 与既有 `p3_bindings`；新增内部历史/会话字段被旧版 `0.6.0-rc.2` 读取的兼容性需另行核验。
+
 - 0.6.0-rc.2：新增 Endfield 混合范式「主页」（侧栏 `01`，新用户默认启动页 `home`，老用户沿用既有 `currentPage`），首屏展示中性色宽体双轨字标 **SU MUSIC**、45° 切角装饰与日推入口（无日推预览），下部保留「曲库总览」（待处理使用黄块墨线警示）与「常用置顶歌单」（无最近播放）。新增本地纯 TS 复刻 Embeat 思路的多路召回日推引擎（`src/main/music/daily.ts`，4 路召回 + 同曲去重 + 单歌手上限 2 首 + 来源标签），按 `(account_key, YYYY-MM-DD)` 存 `app_settings`（schema 仍为 8），每日 30 首并支持「换一批」；新增极简日推列表视图（封面、歌名、歌手、推荐标签、播放/暂停、下一首）与受限 `play_references` 批量入队命令，零额外外部请求与 GD 预算消耗。
 
 - 0.5.2-rc.2：歌曲下载、音质选择、搜索下一首和队列文字优化归属本版本；0.5.1-rc.2 保留原提交 `113139f` 的暂停续播修复。用户已人工核验新增功能，发行版本号和文件名同步更正。
@@ -25,13 +31,13 @@
 - 0.4.2-rc.2：新增默认关闭的 `backgroundPlayback` 布尔偏好和 Windows 托盘，菜单控制复用播放器命令，关闭／更新／系统会话结束统一清理；新增受限 `enqueueHistory` 接口，历史实际版本随队列 JSON 保存并在启动时恢复，无数据库迁移。
 - 搜索组件接收带递增编号的关键词请求；离开搜索页清空本次状态、卸载使旧响应失效，分页使用已提交关键词，重复关键词可再次提交。搜索历史继续持久化。账号状态点及滑条填充使用强调黄，网格歌单名一行、专辑名两行省略。
 
-- 自用 Windows x64 音乐播放器，Electron + Vue + TypeScript，当前版本 `0.6.0-rc.2`，SQLite 迁移版本 **8**。
-- 支持标准版酷狗扫码登录和网易云公开 UID 连接，提供统一账号中心与单账号视图切换；新增在线网易云音源分页搜索、搜索历史浮层、歌单即时本地过滤以及行内内嵌操作面板。
+- 自用 Windows x64 音乐播放器，Electron + Vue + TypeScript，当前版本 `0.6.1`，SQLite 迁移版本 **8**。
+- 支持酷狗双平台扫码登录（标准版 `1005`／概念版 `3116`，共用单一酷狗槽位与 `kg:<userid>` 曲库隔离，支持概念版 VIP 状态查询与手动领取每日 VIP）和网易云公开 UID 连接，提供统一账号中心与单账号视图切换；新增在线网易云音源分页搜索、搜索历史浮层、歌单即时本地过滤以及行内内嵌操作面板。
 - V0 按当前酷狗账号核心范围接受；P0–P4 已在当前 Windows 11 x64 环境收尾。用户已人工接受正式程序的登录同步、界面、播放、版本选择、本地文件与缓存目录。
 - 清理前有 81 项测试、编译版／交付版／隔离安装版共 18 次桌面回归、441 次布局检查，以及独立 NSIS 安装和卸载证据。历史报告、临时资料和 V0 验证器按用户要求删除，不要依赖旧报告作为脚本输入。
 - 2026-11-15 优化歌单导入与界面布局：移除了设置页中的歌曲列表密度项；歌单详情中将“置顶该歌单”按钮移动至右上操作区，歌单内搜索筛选移至与“播放歌单”同一水平线；歌单导入全面支持网易云歌单链接（移动端/网页端/短链），直接绑定 GD/网易云候选 ID 实现即时播放并受控缓存封面。
 - 2026-11-16 优化网易云歌单同步：支持超过 1000 首超大歌单通过官方详情接口分批增量拉取；支持单歌单错误隔离与柔性曲目数校验（遇下架或失效歌曲不中断全局同步，以实际曲目入库并提示差异）。100 项单元测试全数通过。
-- 用户最新要求：发行目录按 `package.json` 的版本号命名，当前为 `release/0.6.0-rc.2/`；`release/0.5.2-rc.2/` 与 `release/0.5.1-rc.2/` 保留。目录中同时保存 NSIS 安装包、Portable EXE、`win-unpacked/Su Music.exe` 和说明。同一版本重新打包更新该目录；版本升级创建新版本目录，已有版本保留。
+- 用户最新要求：发行目录按 `package.json` 的版本号命名，当前为 `release/0.6.1/`；`release/0.6.0-rc.2/`、`release/0.5.2-rc.2/` 与 `release/0.5.1-rc.2/` 保留。目录中同时保存 NSIS 安装包、Portable EXE、`win-unpacked/Su Music.exe` 和说明。同一版本重新打包更新该目录；版本升级创建新版本目录，已有版本保留。
 - 使用说明已合并至 `README.md`，源码与发行包都保留这一份说明；功能和版本变化时同步更新。
 - Git 交付源码、必要工具脚本、构建配置、许可及说明；按用户要求，`tests/` 内的测试、固定样本及回归／诊断脚本仅保存在本机，不提交 Git。依赖、缓存、编译与发行产物属于本机生成内容。
 - 开发说明与已知限制集中在 `docs/`，第三方声明与许可原文集中在 `licenses/`；根目录 `README.md` 提供入口。源码、应用内许可读取和发行包使用相同的文档路径，更新生成或打包脚本时不要恢复旧的根目录文档。
@@ -41,8 +47,8 @@
 ## 产品约束
 
 1. **统一账号中心与单账号视图。** 酷狗与网易云各保留一个账号配置，曲库采用单账号视图；侧栏可快速切换账号，切换时停止旧账号播放并清空队列，隔离播放历史、本地绑定与歌单置顶，公开分享歌单在两边保持共享展示。
-2. **酷狗标准版账号与网易云公开 UID，只读同步。** 酷狗支持真实扫码、手机确认、会话恢复以及默认、自建、收藏歌单读取。网易云使用 1–18 位公开纯数字 UID，不存储密码或 Cookie，首次连接自动同步，之后仅用户手动点击刷新；歌单分类为默认（我喜欢的音乐）、自建和收藏。未知分类显式提示，不用标题、位置或私人账号硬编码分类。
-3. 同步先完整读取并核对目录、分页、曲目数和身份，再事务替换。网易云单次响应上限 32 MiB，支持断点续传缓存（`netease_playlist:<id>:<updateTime>:<trackCount>`）。失败、取消、会话失效、退出登录均保留上次成功的本机曲库。不要新增云端编辑或收藏增删请求。
+2. **酷狗双平台账号与网易云公开 UID，歌单只读同步。** 酷狗支持标准版（`standard`，`appid=1005`／`clientver=20489`）与概念版（`concept`，`appid=3116`／`clientver=11440`）真实扫码、手机确认、会话恢复及默认／自建／收藏歌单读取。两者共用单一酷狗槽位与 `kg:<userid>` 曲库，跨平台扫码采用原子切换（新会话 `identity` 校验并写入 vault 前保留旧登录）；概念版 `/v3/get_my_info` 使用概念版专属 RSA 公钥（`publicLiteRasKey`，对应源码 `CONCEPT_PUBLIC_KEY`），`Set-Cookie` 更新的 `dfid`/`t1` 通过串行队列持久化到 `app_settings`（`kugou-device`）与 `vault.save()`，无数据库迁移（schema 仍为 **8**）。网易云使用 1–18 位公开纯数字 UID，不存储密码或 Cookie，首次连接自动同步，之后仅用户手动点击刷新；歌单分类为默认（我喜欢的音乐）、自建和收藏。未知分类显式提示，不用标题、位置或私人账号硬编码分类。
+3. 同步先完整读取并核对目录、分页、曲目数和身份，再事务替换。网易云单次响应上限 32 MiB，支持断点续传缓存（`netease_playlist:<id>:<updateTime>:<trackCount>`）。失败、取消、会话失效、退出登录均保留上次成功的本机曲库。不要新增云端歌单编辑或收藏增删请求。**例外说明（酷狗每日 VIP 手动领取）：** 歌单同步本身保持严格只读；`claimDailyVip`（`POST /youth/v1/recharge/receive_vip_listen_song`）是独立的用户主动触发福利操作（绝不静默或自动执行，单次点击最多发送 1 次 POST，无自动重试，`vipJob` 互斥防重入），遇 `20028` 或 `ssa-code` 立即中止；`131001` 需结合脱敏 `error_msg` 并重查 `vip_info` 判定结果。官方 `get_union_vip?busi_type=concept` 必须使用当前会话自身平台的 `appid`（跨 `appid` 如 `1005`→`3116` 会返回 `20017`），并解析 `data.busi_vip[]`（顶层 `data.is_vip` 可能为 `0`）；仅将非敏感 VIP 摘要缓存至 `app_settings`（`kugou-vip-status:<userid>`）。
 4. 网易云歌曲直接绑定原曲 ID 创建 GD/网易云播放绑定，无需按标题重新搜索；同步时保留用户手动选择的其他版本、本地文件和重复位置。
 5. 分享导入独立展示，支持酷狗分享与网易云歌单链接，相同全局标识可关联账号歌单。歌曲始终按**歌单与位置**保存；同曲、同 hash 的重复位置不得全局去重。网易云导入歌曲直接绑定 GD/网易云候选 ID，保证开箱即播。
 6. 播放优先级：相同录音与版本 → 完整稳定播放 → 用户所选音质，默认 320 kbps；所选不可用时回退 320、128。找不到原版时提供替代选择、本地关联或明确的不可用状态。不能把搜索、元数据匹配、地址非空、局部资源读取或仅下载完整当成自然完整播放通过。
@@ -64,7 +70,7 @@
 - electron-builder Portable 运行时使用 `PORTABLE_EXECUTABLE_DIR`／`PORTABLE_EXECUTABLE_FILE`，资料写入 EXE 旁的 `Data/`；不要使用指向临时解压目录的 `process.execPath` 计算便携资料位置。安装版仍使用 `%APPDATA%\Su Music\`。
 - 软件更新只由设置页手动触发。主进程固定访问 `ACGsu/su-music` 的 GitHub Release，按当前安装版／Portable 形态选择精确命名的资产，并在执行前核对同名 `.sha256`；渲染器不能提交 URL、文件名或命令。正式版忽略预发布，预发布版可以继续接收预发布和正式版。
 - 更新助手由短时 PowerShell 引导进程通过 `Start-Process -WindowStyle Hidden` 启动，工作目录固定为资料目录下的 `updates/`；不要恢复直接 `spawn(powershell, ..., { detached: true })`，它在当前 Windows 环境会退出而不执行脚本。主进程必须在 20 秒内确认助手写入本次随机命名的就绪文件，再写入执行确认并返回给退出流程；未确认的助手不能替换程序。助手等待主进程退出后才更新，重新启动时使用目标 EXE 所在目录，并清理本次握手文件。
-- `contextIsolation=true`、`sandbox=true`、`nodeIntegration=false`。只通过固定的 preload 接口通信；主进程核对发送 frame、受信任页面及 DTO 字段。不要引入任意 URL／路径／命令执行接口。
+- `contextIsolation=true`、`sandbox=true`、`nodeIntegration=false`。只通过固定的 preload 接口通信；主进程核对发送 frame、受信任页面及 DTO 字段。不要引入任意 URL／路径／命令执行接口。酷狗双平台与 VIP 相关 IPC：`CHANNELS.login` 接收可选 `platform` 并经 `validateKugouPlatform` 严格校验（仅允许 `undefined`/`'standard'`/`'concept'`），新增无参受限通道 `CHANNELS.refreshKugouVip` 与 `CHANNELS.claimDailyVip`（拒收任何非 `undefined` 参数），同步维护 `src/main/desktop-security.ts` 桥接方法清单及负向安全断言。
 - Vue 响应式对象不能直接穿过 contextBridge。播放请求使用 `validatePlayerCommand` 构造固定字段的普通对象；回归必须实际点击版本按钮，不能只直调主进程绕过界面。
 - GD 搜索、元数据补充、播放地址解析共享持久化预算 **45 次／5 分钟**。实时脚本也共用正常资料目录的 `gd-budget.sqlite`，不能另开预算规避限流。
 - 酷狗凭据绝不发送 GD。公网地址由主进程按允许 host、协议及重定向核查。渲染器只接收临时 `su-music://media/<token>`，本地文件也只使用注册记录。
@@ -81,7 +87,7 @@
 | `src/main/index.ts` | 窗口、固定 IPC、协议、safeStorage、生命周期；测试 flag 只使用隔离资料。 |
 | `src/main/background.ts` | 托盘创建、菜单、窗口隐藏／恢复和明确退出状态；通过注入依赖进行离线测试。 |
 | `src/main/database.ts` | 迁移、账号隔离曲库、候选缓存、版本绑定、显示覆盖、同步重排对应、历史与本地记录。 |
-| `src/main/account/` | 标准版协议、QR、完整分页采集、会话及同步状态。 |
+| `src/main/account/` | 酷狗双平台协议（`1005`／`3116`）、QR、完整分页采集、会话／Cookie 持久化、概念版 VIP 状态与手动领取及同步状态。 |
 | `src/main/music/` | 分享解析、GD、预算、版本匹配、封面、资源头部、同步身份对应。 |
 | `src/main/player/` | 队列控制、实际来源、临时媒体协议与范围请求、自选目录与容量的完整缓存、本地音频。 |
 | `src/shared/` | 受限 DTO、校验、曲名整理及播放类型。 |

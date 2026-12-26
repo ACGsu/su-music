@@ -33,12 +33,22 @@ export interface OnlineSearchRequest {
   pageSize?: number
   refresh?: boolean
 }
+export interface KugouSearchItem {
+  id: string
+  title: string
+  artists: string[]
+  album: string | null
+  durationMs: number | null
+  sourceKind: 'kugou'
+}
 export interface OnlineSearchResult {
   query: string
   page: number
   pageSize: number
   hasMore: boolean
   candidates: SourceCandidate[]
+  sourceKind?: 'kugou' | 'gd'
+  kugouItems?: KugouSearchItem[]
   fromCache: boolean
   metadataWarning: string | null
 }

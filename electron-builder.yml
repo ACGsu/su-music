@@ -11,6 +11,7 @@ files:
   - docs/AGENT.md
   - docs/KNOWN_LIMITATIONS.md
   - docs/TESTING.md
+  - docs/assets/*.png
   - build/icon.ico
   - licenses/**/*
 asar: true
