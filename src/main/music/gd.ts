@@ -220,10 +220,11 @@ export class GdNeteaseAdapter {
     this.cache = cache; this.budget = budget; this.http = http
   }
 
-  private async json(url: string, scope: 'gd' | 'netease', onReserved?: () => void, maxBytes = 2 * 1024 * 1024, headroom = 0): Promise<unknown> {
+  private async json(url: string, scope: 'gd' | 'netease', onReserved?: () => void, maxBytes = 2 * 1024 * 1024, headroom = 0, signal?: AbortSignal): Promise<unknown> {
+    if (signal?.aborted) throw new SourceError('SOURCE_TIMEOUT')
     this.budget.reserve(headroom)
     onReserved?.()
-    try { return await this.http.json(url, scope, maxBytes) }
+    try { return await this.http.json(url, scope, maxBytes, signal) }
     catch (error) { if (error instanceof SourceError && error.code === 'SOURCE_RATE_LIMITED') this.budget.cooldown(error.retryAt ?? Date.now() + 60_000); throw error }
   }
 
@@ -241,13 +242,14 @@ export class GdNeteaseAdapter {
     return parseNeteaseLyrics(await this.json(address.href, 'netease', undefined, 512 * 1024, 2))
   }
 
-  search(input: string | OnlineSearchRequest, force = false): Promise<OnlineSearchResult> {
+  search(input: string | OnlineSearchRequest, force = false, signal?: AbortSignal): Promise<OnlineSearchResult> {
     const req = validateOnlineSearchRequest(typeof input === 'string' ? { query: input, refresh: force } : { ...input, refresh: force || input.refresh })
     const cleanQuery = withoutAudioExtension(req.query)
     const key = cleanQuery.normalize('NFKC').toLocaleLowerCase('en-US')
     const pageKey = `${key}:${req.page}`
     const cached = req.refresh ? null : (this.cache.getSourceCache<OnlineSearchResult>('search', pageKey) ?? (req.page === 1 ? this.cache.getSourceCache<OnlineSearchResult>('search', key) : null))
     if (cached) return Promise.resolve({ ...cached, fromCache: true })
+    if (signal) return this.searchFresh(cleanQuery, key, pageKey, req.page, req.pageSize, req.refresh, signal)
     const pendingKey = pageKey
     const waiting = this.pending.get(pendingKey)
     if (waiting) return waiting
@@ -256,16 +258,16 @@ export class GdNeteaseAdapter {
     return work
   }
 
-  private async searchFresh(query: string, key: string, pageKey: string, page: number, pageSize: number, force: boolean): Promise<OnlineSearchResult> {
+  private async searchFresh(query: string, key: string, pageKey: string, page: number, pageSize: number, force: boolean, signal?: AbortSignal): Promise<OnlineSearchResult> {
     const address = new URL('https://music-api.gdstudio.xyz/api.php')
     address.search = new URLSearchParams({ types: 'search', source: 'netease', name: query, count: String(pageSize), pages: String(page) }).toString()
-    const raw = await this.json(address.href, 'gd'), found = parseGdSearch(raw, pageSize)
+    const raw = await this.json(address.href, 'gd', undefined, undefined, 0, signal), found = parseGdSearch(raw, pageSize)
     const missing = found.filter(candidate => force || !this.cache.getSourceCache<SourceCandidate>('candidate', candidateKey(candidate))?.metadataComplete)
     let filled: SourceCandidate[] = [], warning: string | null = null
     if (missing.length) {
       const metadata = new URL('https://music.163.com/api/song/detail/')
       metadata.search = new URLSearchParams({ id: missing[0]!.trackId, ids: JSON.stringify(missing.map(candidate => Number(candidate.trackId))) }).toString()
-      try { filled = enrichNeteaseCandidates(missing, await this.json(metadata.href, 'netease')) }
+      try { filled = enrichNeteaseCandidates(missing, await this.json(metadata.href, 'netease', undefined, undefined, 0, signal)) }
       catch (error) { if (error instanceof SourceError && error.code === 'SOURCE_RATE_LIMITED') throw error; warning = '部分候选未能补全时长，需人工对照。'; filled = missing }
       for (const candidate of filled) this.cache.setSourceCache('candidate', candidateKey(candidate), candidate, DAY)
     }
@@ -327,7 +329,7 @@ export class GdNeteaseAdapter {
     return result
   }
 
-  async resolvePlayback(candidate: CandidateId, options: { quality?: AudioQuality; recovery?: boolean; force?: boolean; lowQuality?: boolean; maxAttempts?: number; attempts?: PlaybackAttempts } = {}): Promise<{ url: string; bitrate: number | null; qualityCode: number | null; size: number | null; attempts: number }> {
+  async resolvePlayback(candidate: CandidateId, options: { quality?: AudioQuality; recovery?: boolean; force?: boolean; lowQuality?: boolean; maxAttempts?: number; attempts?: PlaybackAttempts; signal?: AbortSignal } = {}): Promise<{ url: string; bitrate: number | null; qualityCode: number | null; size: number | null; attempts: number }> {
     const requested = options.quality ?? (options.lowQuality ? 128 : 320)
     const key = candidateKey(candidate) + ':' + requested, cached = options.force ? null : this.addresses.get(key)
     if (cached && cached.at + 120000 > Date.now()) return { ...cached.value, attempts: 0 }
@@ -341,7 +343,7 @@ export class GdNeteaseAdapter {
       try {
         const url = new URL('https://music-api.gdstudio.xyz/api.php')
         url.search = new URLSearchParams({ types: 'url', source: 'netease', id: candidate.trackId, br: String(bitrate) }).toString()
-        const body = await this.json(url.href, 'gd', () => budget.used++)
+        const body = await this.json(url.href, 'gd', () => budget.used++, undefined, 0, options.signal)
         const value = parseGdResource(body)
         const actual = inferAudioQuality({ qualityCode: value.qualityCode, bitrate: value.bitrate })
         if (actual !== null && actual !== requested && !qualityAtLeast(actual, bitrate)) { last = new SourceError('RESOURCE_UNAVAILABLE'); continue }

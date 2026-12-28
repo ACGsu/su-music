@@ -43,6 +43,10 @@ const kugouHeading = computed(() => {
 
 const vip = computed(() => props.state?.kugou?.vip ?? null)
 const showVipSection = computed(() => isAuthenticated.value && (kugouPlatform.value === 'concept' || Boolean(vip.value)))
+const vipAlreadyReceived = computed(() => {
+  const v = vip.value
+  return Boolean(v?.claimedToday === true || v?.claimPhase === 'claimed' || v?.claimPhase === 'already_claimed')
+})
 
 const vipTypeText = computed(() => {
   const v = vip.value
@@ -54,25 +58,28 @@ const vipTypeText = computed(() => {
 
 const vipTodayText = computed(() => {
   const v = vip.value
+  if (v?.claimedToday === true || v?.claimPhase === 'claimed' || v?.claimPhase === 'already_claimed') return '今日已领取'
+  if (v?.isVip && v.claimedToday === false) return '权益生效中（今日待续领）'
+  if (v?.isVip) return 'VIP 权益已生效'
   if (!v || v.claimedToday === null) return '待检查'
   return v.claimedToday ? '今日已生效/已领取' : '今日待领取'
 })
 
 const vipClaimDisabled = computed(() => {
-  if (busy.value) return true
+  if (busy.value || vipAlreadyReceived.value) return true
   const v = vip.value
   if (!v) return false
   if (v.status === 'loading') return true
-  if (['claiming', 'already_claimed', 'claimed', 'risk_blocked'].includes(v.claimPhase)) return true
-  if (v.claimedToday === true) return true
+  if (['claiming', 'risk_blocked'].includes(v.claimPhase)) return true
   return false
 })
 
 const vipClaimLabel = computed(() => {
+  if (vipAlreadyReceived.value) return '已领取VIP'
   const v = vip.value
   if (v?.claimPhase === 'claiming') return '领取中…'
   if (v?.claimPhase === 'risk_blocked') return '今日受限'
-  if (v?.claimedToday === true || v?.claimPhase === 'already_claimed' || v?.claimPhase === 'claimed') return '今日已生效'
+  if (v?.isVip && v.claimedToday === false) return '续领每日 VIP'
   return '领取每日 VIP'
 })
 
@@ -105,7 +112,10 @@ const logout = () => action(() => window.suMusic.logout())
 const sync = () => action(() => window.suMusic.syncAccount())
 const cancelSync = () => action(() => window.suMusic.cancelSync())
 const refreshVip = () => action(() => window.suMusic.refreshKugouVip())
-const claimDailyVip = () => action(() => window.suMusic.claimDailyVip())
+const claimDailyVip = () => {
+  if (vipClaimDisabled.value) return
+  return action(() => window.suMusic.claimDailyVip())
+}
 
 const connectNetease = () => {
   const uid = neteaseUidInput.value.trim()
@@ -115,6 +125,12 @@ const connectNetease = () => {
 const refreshNetease = () => action(() => window.suMusic.refreshNetease())
 const cancelNeteaseSync = () => action(() => window.suMusic.cancelNeteaseSync())
 const logoutNetease = () => action(() => window.suMusic.logoutNetease())
+const loginNetease = () => action(() => window.suMusic.startNeteaseLogin())
+const cancelNeteaseLogin = () => action(() => window.suMusic.cancelNeteaseLogin())
+const refreshNeteaseVip = () => action(() => window.suMusic.refreshNeteaseVip())
+const netease = computed(() => props.state?.netease)
+const neteaseOfficial = computed(() => netease.value?.authMode==='qr'&&netease.value.connected)
+const neteasePhaseText = computed(() => netease.value?.phase==='waiting_scan'?'请用网易云 App 扫码':netease.value?.authMode==='uid'&&netease.value.connected?'公开 UID · 只读':phaseCopy[netease.value?.phase??'logged_out'])
 const switchProvider = (provider: 'kugou' | 'netease') => action(() => window.suMusic.switchAccount(provider))
 
 const scanPrompt = computed(() => qrPlatform.value === 'concept' ? '请用酷狗概念版扫码' : '请用酷狗标准版扫码')
@@ -154,7 +170,8 @@ const syncCopy: Record<string, string> = {
 
 const neteaseSyncCopy: Record<string, string> = {
   idle: '尚未同步',
-  reading_directory: '正在读取公开歌单目录',
+  reading_directory: '正在读取歌单目录',
+  checking_directory: '正在核对目录',
   reading_tracks: '正在读取歌单曲目',
   completed: '同步已完成',
   failed: '同步未完成',
@@ -316,7 +333,7 @@ const neteaseSyncCopy: Record<string, string> = {
             <dd>{{ vip?.lastCheckedAt ? new Date(vip.lastCheckedAt).toLocaleString('zh-CN') : '尚未检查' }}</dd>
           </div>
         </dl>
-        <p v-if="vip?.message" :class="vipMessageWarning ? 'inline-warning' : 'source-note'" role="status">{{ vip.message }}</p>
+        <p v-if="vip?.message && !(vipAlreadyReceived && (vip.claimPhase === 'ambiguous' || vip.message.includes('领取结果待确认')))" :class="vipMessageWarning ? 'inline-warning' : 'source-note'" role="status">{{ vip.message }}</p>
       </div>
 
       <div class="sync-status" v-if="(state?.kugou?.sync || state?.sync) && ((state?.kugou?.sync || state?.sync)!.phase !== 'idle' || (state?.kugou?.sync || state?.sync)!.lastSuccessAt)" data-sync-status>
@@ -345,23 +362,38 @@ const neteaseSyncCopy: Record<string, string> = {
       <div class="setting-row">
         <div>
           <h3>
-            网易云音乐（公开 UID）
+            网易云音乐
             <span v-if="state?.activeProvider === 'netease'" class="provider-active-badge">当前曲库</span>
           </h3>
-          <p>{{ state?.netease?.account?.nickname || state?.netease?.cachedAccount?.nickname || '通过公开 UID 读取用户公开歌单及曲目，不保存网易云凭据。' }}</p>
+          <p>{{ state?.netease?.account?.nickname || state?.netease?.cachedAccount?.nickname || '扫码连接官方账号，或使用公开 UID 只读连接。' }}</p>
           <p v-if="state?.netease?.account || state?.netease?.cachedAccount" class="account-number">
             UID {{ state?.netease?.account?.uid || state?.netease?.cachedAccount?.uid }}
             <span v-if="!state?.netease?.account"> · 本地缓存</span>
           </p>
         </div>
-        <span class="status-label" data-netease-status>{{ state?.netease?.connected ? '已连接' : '尚未连接' }}</span>
+        <span class="status-label" data-netease-status>{{ neteasePhaseText }}</span>
+      </div>
+
+      <div class="account-actions">
+        <button class="button primary" :disabled="busy" data-netease-login @click="loginNetease">{{ neteaseOfficial ? '重新扫码' : netease?.qrImage ? '刷新二维码' : '扫码登录网易云' }}</button>
+        <button v-if="netease?.qrImage || netease?.phase==='creating_qr'" class="button" :disabled="busy" data-netease-cancel-login @click="cancelNeteaseLogin">取消扫码</button>
+      </div>
+      <div v-if="netease?.qrImage" class="netease-qr-card" data-netease-qr>
+        <img :src="netease.qrImage" alt="网易云官方登录二维码" width="190" height="190" />
+        <div><h3>{{ neteasePhaseText }}</h3><p class="source-note">请在网易云 App 中核对账号并确认登录。</p><p v-if="netease.qrDeadline" class="source-note">有效至 {{ new Date(netease.qrDeadline).toLocaleTimeString('zh-CN') }}</p></div>
+      </div>
+      <p v-if="netease?.message" class="source-note" role="status">{{ netease.message }}</p>
+      <div v-if="neteaseOfficial" class="netease-vip-card" data-netease-vip>
+        <div class="setting-row"><div><h3>网易云黑胶 VIP</h3><p>{{ netease?.vip?.status==='loading'?'正在查询…':netease?.vip?.isVip ? netease.vip.label || '已生效' : '未开通' }}</p></div><button class="button" :disabled="busy||netease?.vip?.status==='loading'" data-netease-refresh-vip @click="refreshNeteaseVip">刷新 VIP 状态</button></div>
+        <p class="source-note">到期时间 {{ netease?.vip?.expireAt ? new Date(netease.vip.expireAt).toLocaleString('zh-CN') : '—' }}</p>
+        <p v-if="netease?.vip?.message" class="inline-warning" role="status">{{ netease.vip.message }}</p>
       </div>
 
       <div v-if="!state?.netease?.connected" class="netease-connect-form">
         <input
           v-model="neteaseUidInput"
           type="text"
-          placeholder="请输入 1–18 位网易云公开 UID"
+          placeholder="公开 UID 只读连接（1–18 位数字）"
           data-netease-uid-input
           :disabled="busy"
           @keydown.enter.prevent="connectNetease"
@@ -374,18 +406,18 @@ const neteaseSyncCopy: Record<string, string> = {
       <div v-else class="account-actions">
         <button
           class="button primary"
-          :disabled="busy || ['reading_directory','reading_tracks'].includes(state?.netease?.sync?.phase || '')"
+          :disabled="busy || ['reading_directory','reading_tracks','checking_directory'].includes(state?.netease?.sync?.phase || '')"
           data-netease-refresh
           @click="refreshNetease"
         >
           刷新歌单
         </button>
-        <button class="button" :disabled="busy" data-netease-logout @click="logoutNetease">退出连接</button>
+        <button class="button" :disabled="busy" data-netease-logout @click="logoutNetease">{{ neteaseOfficial ? '退出官方登录' : '退出连接' }}</button>
       </div>
 
       <div v-if="state?.netease?.sync && (state.netease.sync.phase !== 'idle' || state.netease.sync.lastSuccessAt)" class="sync-status" data-netease-sync-status>
         <h3>{{ neteaseSyncCopy[state.netease.sync.phase] || state.netease.sync.phase }}</h3>
-        <p v-if="['reading_directory','reading_tracks'].includes(state.netease.sync.phase)">
+        <p v-if="['reading_directory','reading_tracks','checking_directory'].includes(state.netease.sync.phase)">
           {{ state.netease.sync.completedCollections }} / {{ state.netease.sync.totalCollections }} 个歌单
           <button class="button" :disabled="busy" data-netease-cancel-sync @click="cancelNeteaseSync">取消同步</button>
         </p>
@@ -411,6 +443,7 @@ const neteaseSyncCopy: Record<string, string> = {
 .provider-switch-buttons .button{font-size:11px;padding:5px 10px;min-height:30px}
 .account-sub-section{padding:16px 0;border-bottom:1px solid var(--line)}
 .netease-section{border-bottom:0}
+.netease-qr-card{display:flex;align-items:center;gap:22px;padding:20px 0;flex-wrap:wrap}.netease-qr-card img{background:#fff;padding:8px;flex:none}.netease-vip-card{margin-top:14px;padding:12px 16px;border:1px solid var(--line);background:var(--elevated)}.netease-vip-card .setting-row{padding:0 0 10px;min-height:60px}
 .account-number{font-size:11px;font-variant-numeric:tabular-nums}
 .account-actions{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-top:18px}
 .kugou-platform-select{flex:none}

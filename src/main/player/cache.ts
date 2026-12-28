@@ -86,7 +86,7 @@ export class SongCache {
         const sidecar=path.join(root,name),sideStat=fs.lstatSync(sidecar)
         if(!sideStat.isFile()||sideStat.isSymbolicLink()||sideStat.size>16384)continue
         const row=JSON.parse(fs.readFileSync(sidecar,'utf8')) as CachedAudio,filename=path.join(root,name.slice(0,-5)+'.audio'),stat=fs.lstatSync(filename)
-        if(row.key!==name.slice(0,-5)||!/^(?:gd:netease:[1-9]\d{0,17}|kugou:[a-f0-9]{32})$/.test(row.identity)||!['MP3','FLAC','WAV'].includes(row.format??'')||!stat.isFile()||stat.isSymbolicLink()||stat.size!==row.size||stat.mtimeMs!==row.mtime||row.size<=0||row.size>MAX_TRACK)continue
+        if(row.key!==name.slice(0,-5)||!/^(?:gd:netease:[1-9]\d{0,17}|netease:[1-9]\d{0,17}|kugou:[a-f0-9]{32})$/.test(row.identity)||!['MP3','FLAC','WAV'].includes(row.format??'')||!stat.isFile()||stat.isSymbolicLink()||stat.size!==row.size||stat.mtimeMs!==row.mtime||row.size<=0||row.size>MAX_TRACK)continue
         result.push({...row,filename})
       }catch{}
     }return result

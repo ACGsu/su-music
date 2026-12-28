@@ -6,7 +6,7 @@ import type { PlaybackTarget } from '../../shared/playback.ts'
 
 type SearchRow =
   | { kind: 'kugou'; key: string; item: KugouSearchItem }
-  | { kind: 'gd'; key: string; item: SourceCandidate }
+  | { kind: 'gd'; key: string; item: SourceCandidate; origin: 'netease_official'|'gd' }
 
 const props = defineProps<{ request?: { id: number; query: string } | null }>()
 const emit = defineEmits<{
@@ -120,7 +120,7 @@ function handlePageResults(data: OnlineSearchResult): void {
       const key = 'gd:' + item.trackId
       if (!seenIds.has(key)) {
         seenIds.add(key)
-        results.value.push({ kind: 'gd', key, item })
+        results.value.push({ kind: 'gd', key, item, origin: data.searchOrigin==='netease_official'?'netease_official':'gd' })
         newCount++
       }
     }
@@ -213,6 +213,7 @@ watch(sentinel, (el) => {
           <h3>{{ row.item.title }}</h3>
           <p>{{ row.item.artists.join('、') || '歌手资料缺失' }} · {{ duration(row.item.durationMs) }}</p>
           <p class="source-note album-text" :title="row.item.album || '专辑资料缺失'">{{ row.item.album || '专辑资料缺失' }}</p>
+          <p class="source-note">{{ row.kind==='kugou'?'酷狗':row.origin==='netease_official'?'网易云官方':'GD 音乐台 · 网易云' }}</p>
           <p v-if="row.kind === 'gd' && !row.item.metadataComplete" class="source-note">资料待核对</p>
         </div>
         <div class="playback-actions">

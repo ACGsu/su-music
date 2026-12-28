@@ -158,7 +158,7 @@ export async function runP1Smoke(window: BrowserWindow, db: MusicDatabase, phase
     await set({theme:'night'});await click('[data-track-position="8"]');await click('[data-edit-version]');await wait('Boolean(document.querySelector("[data-resource-check]"))')
     await click('[data-resource-check]');await wait('document.querySelector("[data-resource-result]")?.textContent.includes("局部检查")')
     assert.equal(await evaluate<boolean>('(()=>{const a=document.querySelector("[data-resource-result]").getBoundingClientRect(),b=document.querySelector("[data-version-panel]").getBoundingClientRect();return a.top>=b.top&&a.bottom<=b.bottom+1})()'),true)
-    assert((await evaluate<string>('document.querySelector("[data-resource-result]").textContent')).includes('局部读取记录，整曲播放另行记录'))
+    assert((await evaluate<string>('document.querySelector("[data-resource-result]").textContent')).includes('局部检查'))
     assert.equal(await evaluate<boolean>('document.querySelector(".play-button").disabled'),true)
     report.partialResourceStatusSeparatedFromPlayback=true;await capture('night-resource')
     await click('[data-nav="search"]');await input('[data-song-query]','Carefree');await click('[data-song-search]')

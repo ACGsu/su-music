@@ -1,11 +1,15 @@
 import type { AccountInfo, AccountState, Device, KugouAccountState, KugouPlatform, KugouSession, KugouVipProduct, KugouVipState, NeteaseAccountInfo, NeteaseAccountState } from '../../shared/account.ts'
 import type { MusicDatabase } from '../database.ts'
+import { setTimeout as delay } from 'node:timers/promises'
+import { NeteaseError, emptyNeteaseVip, newNeteaseDevice, validNeteaseSession, parseNeteaseQrKey, parseNeteaseQrStatus, parseNeteaseIdentity, parseNeteaseVip, parseNeteaseSongUrl, parseNeteaseSearch, readNeteaseDirectory, readNeteasePlaylist } from './netease-protocol.ts'
+import type { NeteaseSession, NeteaseTransport, NeteaseSongMeta, NeteaseSongResult } from './netease-protocol.ts'
+import type { NeteaseLevel } from '../../shared/audio-quality.ts'
 import type { CredentialVault } from '../vault.ts'
 import { AccountError, beijingDateString, isKugouPlatform, newKugouDevice, parseAccountIdentity, parseKugouSongUrl, parseKugouVipInfo, parseYouthDayVipResult, record, sessionValid } from './protocol.ts'
 import type { KugouAudioMeta, KugouSongUrlResult, KugouTransport } from './protocol.ts'
 import type { KugouQualityStep } from '../../shared/audio-quality.ts'
 import { readKugouLibrary } from './library.ts'
-import { qrImage } from './qr.ts'
+import { qrImage, neteaseQrImage } from './qr.ts'
 import { GdNeteaseAdapter, type NeteasePlaylistSummary } from '../music/gd.ts'
 import { SourceError } from '../music/errors.ts'
 
@@ -69,7 +73,8 @@ function sanitizeCachedVip(raw: unknown, expectedPlatform: KugouPlatform, today:
   const lastCheckedAt = typeof obj.lastCheckedAt === 'string' ? obj.lastCheckedAt.slice(0, 64) : null
   const checkedToday = !!lastCheckedAt && beijingDateString(Date.parse(lastCheckedAt) || 0) === today
   const sameAttemptDay = lastClaimAttemptDay === today
-  const claimedToday = checkedToday && typeof obj.claimedToday === 'boolean' ? obj.claimedToday : null
+  const confirmedClaim = sameAttemptDay && obj.claimedToday === true && (obj.claimPhase === 'claimed' || obj.claimPhase === 'already_claimed')
+  const claimedToday = confirmedClaim ? true : checkedToday && typeof obj.claimedToday === 'boolean' ? obj.claimedToday : null
   const claimPhase = sameAttemptDay && (obj.claimPhase === 'claimed' || obj.claimPhase === 'already_claimed' || obj.claimPhase === 'not_eligible' || obj.claimPhase === 'risk_blocked' || obj.claimPhase === 'ambiguous')
     ? obj.claimPhase
     : claimedToday === true
@@ -136,6 +141,16 @@ export class AccountController {
   private cookieSaveTail: Promise<void> = Promise.resolve()
   private neteaseSyncAbort: AbortController | null = null
   private neteaseSyncJob: Promise<void> | null = null
+  private neteaseVault: CredentialVault | null = null
+  private neteaseTransport: NeteaseTransport | null = null
+  private neteaseSession: NeteaseSession | null = null
+  private neteaseGeneration = 0
+  private neteaseLoginAbort: AbortController | null = null
+  private neteaseLoginJob: Promise<void> | null = null
+  private neteaseVipJob: Promise<void> | null = null
+  private neteaseCookieSaveTail: Promise<void> = Promise.resolve()
+  private neteaseBeforeLogin: NeteaseAccountState | null = null
+  private diagLog: ((event: { source: 'kugou' | 'netease'; stage: 'song_url' | 'restore' | 'session_missing'; code: string; fatal?: boolean; platform?: KugouPlatform; apiStatus?: number | null; errcode?: number | null; hasUrl?: boolean; freePart?: boolean; durSec?: number; failProcess?: string; quality?: number }) => void) | null = null
   private stopped = false
   private options: { pollMs: number; ttlMs: number; firstPollMs: number }
   private state: {
@@ -159,7 +174,8 @@ export class AccountController {
     const cachedKg = db.getSetting<AccountInfo | null>('cached-kugou-account', null)
     const lastKg = db.getSetting<string | null>('last-sync-at', null)
     const cachedNe = db.getSetting<NeteaseAccountInfo | null>('cached-netease-account', null)
-    const neConnected = db.getSetting<boolean>('netease-connected', false)
+    const neMode = db.getSetting<unknown>('netease-auth-mode', null)
+    const neConnected = neMode==='uid'||neMode===null&&db.getSetting<boolean>('netease-connected', false)
     const lastNe = cachedNe ? db.getSetting<string | null>('last-sync:ne:' + cachedNe.uid, null) : null
     const provider = db.activeAccountProvider()
 
@@ -181,6 +197,8 @@ export class AccountController {
         sync: { ...emptyKugouSync(), lastSuccessAt: lastKg }
       },
       netease: {
+        authMode: neConnected ? 'uid' : neMode==='qr' ? 'qr' : 'none', phase: neConnected ? 'authenticated' : 'logged_out',
+        hasStoredSession: false, qrImage: null, qrDeadline: null, qrPolling: false, qrChecks: 0, vip: null,
         connected: neConnected,
         account: neConnected ? cachedNe : null,
         cachedAccount: cachedNe,
@@ -240,9 +258,14 @@ export class AccountController {
     this.adapter = adapter
   }
 
+  setDiagnosticLogger(logger: ((event: { source: 'kugou' | 'netease'; stage: 'song_url' | 'restore' | 'session_missing'; code: string; fatal?: boolean; platform?: KugouPlatform; apiStatus?: number | null; errcode?: number | null; hasUrl?: boolean; freePart?: boolean; durSec?: number; failProcess?: string; quality?: number }) => void) | null): void {
+    this.diagLog = logger
+  }
+
   hasKugouSession(): boolean {
     return Boolean(this.session && this.state.kugou.phase === 'authenticated')
   }
+  kugouUid(): string | null { return this.hasKugouSession() ? this.session!.userid : null }
 
   kugouPlatform(): KugouPlatform | null {
     return this.session && this.state.kugou.phase === 'authenticated' ? this.session.platform : null
@@ -251,6 +274,7 @@ export class AccountController {
   async resolveKugouAudio(meta: KugouAudioMeta, kugouParam: '128' | '320' | 'flac', signal?: AbortSignal): Promise<KugouSongUrlResult> {
     const captured = this.session
     if (!captured || this.state.kugou.phase !== 'authenticated') {
+      this.diagLog?.({ source: 'kugou', stage: 'session_missing', code: 'ACCOUNT_REQUIRED', fatal: true })
       return { ok: false, code: 'SESSION_INVALID', fatalForTrack: true, message: accountMessage(new AccountError('ACCOUNT_REQUIRED')) }
     }
     const step: KugouQualityStep = kugouParam === 'flac'
@@ -266,6 +290,9 @@ export class AccountController {
         ...(meta.albumAudioId ? { album_audio_id: meta.albumAudioId } : {})
       }, signal)
       const result = parseKugouSongUrl(body, meta, step)
+      if (!result.ok) {
+        this.diagLog?.({ source: 'kugou', stage: 'song_url', code: result.code, fatal: result.fatalForTrack, platform: captured.platform, quality: step.quality, ...(result.diag ?? {}) })
+      }
       if (!result.ok && result.code === 'SESSION_INVALID' && this.session === captured && !this.stopped) {
         this.state.kugou.phase = 'session_invalid'
         this.state.kugou.account = null
@@ -275,13 +302,21 @@ export class AccountController {
       return result
     } catch (error) {
       const code = error instanceof AccountError ? error.code : 'ACCOUNT_NETWORK_ERROR'
-      if (code === 'ADDITIONAL_VERIFICATION_REQUIRED') {
+      const mapped = code === 'ADDITIONAL_VERIFICATION_REQUIRED'
+        ? { code: 'RISK_BLOCKED' as const, fatal: true }
+        : code === 'ACCOUNT_CANCELLED'
+          ? { code: 'CANCELLED' as const, fatal: true }
+          : code === 'ACCOUNT_TIMEOUT'
+            ? { code: 'TIMEOUT' as const, fatal: false }
+            : { code: 'NETWORK_ERROR' as const, fatal: false }
+      this.diagLog?.({ source: 'kugou', stage: 'song_url', code: mapped.code, fatal: mapped.fatal, platform: captured.platform })
+      if (mapped.code === 'RISK_BLOCKED') {
         return { ok: false, code: 'RISK_BLOCKED', fatalForTrack: true, message: accountMessage(error) }
       }
-      if (code === 'ACCOUNT_CANCELLED') {
+      if (mapped.code === 'CANCELLED') {
         return { ok: false, code: 'CANCELLED', fatalForTrack: true, message: accountMessage(error) }
       }
-      if (code === 'ACCOUNT_TIMEOUT') {
+      if (mapped.code === 'TIMEOUT') {
         return { ok: false, code: 'TIMEOUT', fatalForTrack: false, message: accountMessage(error) }
       }
       return { ok: false, code: 'NETWORK_ERROR', fatalForTrack: false, message: accountMessage(error) }
@@ -312,6 +347,10 @@ export class AccountController {
   }
 
   async restore(): Promise<void> {
+    await Promise.allSettled([this.restoreNetease(), this.restoreKugou()])
+  }
+
+  private async restoreKugou(): Promise<void> {
     const generation = ++this.generation
     try {
       const loaded = await this.vault.read<unknown>()
@@ -356,6 +395,7 @@ export class AccountController {
       }
     } catch (error) {
       if (generation !== this.generation || this.stopped) return
+      this.diagLog?.({ source: 'kugou', stage: 'restore', code: error instanceof AccountError ? error.code : 'INTERNAL_ERROR' })
       this.state.kugou.phase = error instanceof AccountError && error.code === 'SESSION_INVALID' ? 'session_invalid' : 'error'
       this.state.kugou.message = accountMessage(error) ?? '本机登录资料暂时无法读取，请重试。'
       this.changed()
@@ -537,10 +577,11 @@ export class AccountController {
   private mergeVipAfterRefresh(previous: KugouVipState | null, next: KugouVipState, today: string): KugouVipState {
     if (!previous || previous.platform !== next.platform) return next
     const sameAttemptDay = previous.lastClaimAttemptDay === today
+    const confirmedClaim = sameAttemptDay && previous.claimedToday === true && (previous.claimPhase === 'claimed' || previous.claimPhase === 'already_claimed')
     let claimPhase = next.claimPhase
     let message = next.message
-    if (next.claimedToday === true && sameAttemptDay && previous.claimPhase === 'claimed') {
-      claimPhase = 'claimed'
+    if (confirmedClaim) {
+      claimPhase = previous.claimPhase
       message = previous.message
     } else if (sameAttemptDay && previous.claimPhase === 'risk_blocked') {
       claimPhase = 'risk_blocked'
@@ -551,6 +592,7 @@ export class AccountController {
     }
     return {
       ...next,
+      claimedToday: confirmedClaim ? true : next.claimedToday,
       claimPhase,
       lastClaimAttemptDay: sameAttemptDay ? previous.lastClaimAttemptDay : null,
       message
@@ -814,15 +856,193 @@ export class AccountController {
     this.changed()
   }
 
+  setNeteaseServices(vault: CredentialVault, transport: NeteaseTransport): void {
+    this.neteaseVault = vault; this.neteaseTransport = transport
+  }
+
+  hasNeteaseSession(): boolean { return Boolean(this.neteaseSession && this.state.netease.phase !== 'session_invalid' && !this.stopped) }
+  neteaseUid(): string | null { return this.hasNeteaseSession() ? this.neteaseSession!.uid : null }
+  private neteaseCurrent(epoch: number): boolean { return epoch === this.neteaseGeneration && !this.stopped && !this.neteaseLoginAbort?.signal.aborted }
+  private clearNeteaseQr(): void { this.state.netease.qrImage = null; this.state.netease.qrDeadline = null; this.state.netease.qrPolling = false }
+  private cachedNeteaseVip(uid:string){
+    const raw=record(this.db.getSetting<unknown>('netease-vip-status:'+uid,null))
+    if(!raw)return emptyNeteaseVip()
+    const expiry=typeof raw.expireAt==='string'?Date.parse(raw.expireAt):NaN
+    const checked=typeof raw.lastCheckedAt==='string'&&Number.isFinite(Date.parse(raw.lastCheckedAt))?raw.lastCheckedAt.slice(0,64):null
+    return {status:'loaded' as const,isVip:raw.isVip===true&&Number.isFinite(expiry)&&expiry>Date.now(),label:typeof raw.label==='string'?raw.label.slice(0,64):null,expireAt:Number.isFinite(expiry)?String(raw.expireAt):null,lastCheckedAt:checked,message:null}
+  }
+  private neteaseMessage(error: unknown): string {
+    const code = error instanceof NeteaseError ? error.code : ''
+    return code === 'SESSION_INVALID' ? '网易云登录已失效，请重新扫码。' : code === 'RISK_BLOCKED' ? '网易云要求额外验证，请在官方客户端确认。'
+      : code === 'TIMEOUT' ? '网易云请求超时，已保留本地曲库。' : code === 'RATE_LIMITED' ? '网易云请求频繁，请稍后重试。' : '网易云请求未能完成，已保留本地曲库。'
+  }
+  private invalidateNetease(): void {
+    this.neteaseSession = null; this.neteaseSyncAbort?.abort()
+    this.state.netease.phase = 'session_invalid'; this.state.netease.connected = false
+    this.state.netease.account = null; this.state.netease.vip = null; this.state.netease.message = '网易云登录已失效，请重新扫码。'
+    this.changed()
+  }
+  private async callNetease(operation: Parameters<NeteaseTransport['call']>[0], params: Record<string, unknown> = {}, signal?: AbortSignal) {
+    const captured = this.neteaseSession
+    if (!captured || !this.neteaseTransport || !this.hasNeteaseSession()) throw new NeteaseError('SESSION_INVALID')
+    let response
+    try { response = await this.neteaseTransport.call(operation, captured, params, signal) }
+    catch(error){if(error instanceof NeteaseError&&error.code==='SESSION_INVALID'&&this.neteaseSession===captured)this.invalidateNetease();throw error}
+    if (this.neteaseSession !== captured || this.stopped || signal?.aborted) throw new NeteaseError('CANCELLED')
+    if (Number(response.body.code) === 301 || response.cookies.MUSIC_U==='') { this.invalidateNetease(); throw new NeteaseError('SESSION_INVALID') }
+    if (Object.keys(response.cookies).length) {
+      captured.cookies = { ...captured.cookies, ...response.cookies }
+      const task = this.neteaseCookieSaveTail.then(async () => {
+        if (this.neteaseVault && this.neteaseSession === captured && this.hasNeteaseSession()) await this.neteaseVault.save(captured, () => this.neteaseSession === captured && this.hasNeteaseSession())
+      })
+      this.neteaseCookieSaveTail = task.catch(() => {})
+    }
+    return response.body
+  }
+  async resolveNeteaseSong(meta: NeteaseSongMeta, level: NeteaseLevel, signal?: AbortSignal): Promise<NeteaseSongResult> {
+    try {
+      const result = parseNeteaseSongUrl(await this.callNetease('song_url', { ids: '[' + meta.songId + ']', level, encodeType: 'flac' }, signal), meta, level)
+      if (!result.ok) {
+        this.diagLog?.({ source: 'netease', stage: 'song_url', code: result.code, fatal: result.fatalForTrack })
+      }
+      if (!result.ok && result.code === 'SESSION_INVALID') this.invalidateNetease()
+      return result
+    } catch (error) {
+      const code = error instanceof NeteaseError ? error.code : signal?.aborted ? 'CANCELLED' : 'NETWORK_ERROR'
+      const fatal = ['SESSION_INVALID', 'CANCELLED', 'RISK_BLOCKED'].includes(code)
+      this.diagLog?.({ source: 'netease', stage: 'song_url', code, fatal })
+      return { ok: false, code, fatalForTrack: fatal, message: this.neteaseMessage(error) }
+    }
+  }
+  async searchNetease(query: string, page = 1, pageSize = 20, signal?: AbortSignal) {
+    return parseNeteaseSearch(await this.callNetease('search', { s: query, type: 1, limit: pageSize, offset: (page - 1) * pageSize }, signal))
+  }
+  private async restoreNetease(): Promise<void> {
+    if (!this.neteaseVault || !this.neteaseTransport) return
+    const epoch = ++this.neteaseGeneration
+    try {
+      const loaded = await this.neteaseVault.read<unknown>()
+      if (!this.neteaseCurrent(epoch) || !loaded) return
+      if (!validNeteaseSession(loaded)) throw new NeteaseError('SESSION_INVALID')
+      this.state.netease.hasStoredSession = true; this.state.netease.phase = 'stored_session'; this.changed()
+      const controller = new AbortController(); this.neteaseLoginAbort = controller
+      const account = parseNeteaseIdentity((await this.neteaseTransport.call('identity', loaded, {}, controller.signal)).body, loaded.uid)
+      if (!this.neteaseCurrent(epoch)) return
+      const vip=this.cachedNeteaseVip(account.uid),lastSuccessAt=this.db.confirmNeteaseAccount(account,this.state.activeProvider==='netease')
+      this.neteaseSession = loaded
+      this.state.netease.sync={...emptyNeteaseSync(),lastSuccessAt}
+      Object.assign(this.state.netease, { authMode: 'qr', phase: 'authenticated', connected: true, account, cachedAccount: account, vip, message: null })
+      this.neteaseLoginAbort = null; this.changed(); void this.refreshNeteaseVip()
+    } catch (error) {
+      if (!this.neteaseCurrent(epoch)) return
+      this.diagLog?.({ source: 'netease', stage: 'restore', code: error instanceof NeteaseError ? error.code : 'INTERNAL_ERROR' })
+      this.neteaseSession = null; this.state.netease.connected = false; this.state.netease.account = null
+      this.state.netease.phase = error instanceof NeteaseError && error.code === 'SESSION_INVALID' ? 'session_invalid' : 'error'
+      this.state.netease.authMode = 'qr'; this.state.netease.message = this.neteaseMessage(error)
+      this.neteaseLoginAbort = null; this.changed()
+    }
+  }
+  async startNeteaseLogin(): Promise<void> {
+    if (!this.neteaseVault || !this.neteaseTransport) throw new AccountError('ACCOUNT_NETWORK_ERROR')
+    if (!this.neteaseVault.available()) throw new AccountError('CREDENTIAL_PROTECTION_UNAVAILABLE')
+    this.cancelNeteaseLogin()
+    const epoch = ++this.neteaseGeneration, controller = new AbortController()
+    this.neteaseBeforeLogin = structuredClone(this.state.netease); this.neteaseLoginAbort = controller
+    Object.assign(this.state.netease, { phase: 'creating_qr', qrChecks: 0, message: null }); this.changed()
+    try {
+      const key = parseNeteaseQrKey((await this.neteaseTransport.call('qr_key', null, { type: 1 }, controller.signal)).body)
+      if (!this.neteaseCurrent(epoch)) return
+      Object.assign(this.state.netease, { phase: 'waiting_scan', qrImage: neteaseQrImage(key), qrDeadline: Date.now() + this.options.ttlMs, qrPolling: true })
+      this.changed()
+      const job = this.pollNeteaseLogin(key, epoch, controller)
+      this.neteaseLoginJob = job
+      void job.finally(() => { if (this.neteaseLoginJob === job) this.neteaseLoginJob = null })
+    } catch (error) {
+      if (!this.neteaseCurrent(epoch)) return
+      this.cancelNeteaseLogin(); this.state.netease.message = this.neteaseMessage(error); this.changed()
+    }
+  }
+  cancelNeteaseLogin(): void {
+    this.neteaseGeneration++; this.neteaseLoginAbort?.abort(); this.neteaseLoginAbort = null
+    if (this.neteaseBeforeLogin) {
+      this.state.netease = { ...this.neteaseBeforeLogin, sync: this.state.netease.sync, vip: this.neteaseSession ? this.state.netease.vip : this.neteaseBeforeLogin.vip }
+      if(this.neteaseBeforeLogin.authMode==='qr'&&!this.neteaseSession)Object.assign(this.state.netease,{phase:'session_invalid',connected:false,account:null,vip:null})
+      this.neteaseBeforeLogin = null
+    } else if (!this.neteaseSession && ['creating_qr', 'waiting_scan', 'waiting_confirm', 'verifying'].includes(this.state.netease.phase)) this.state.netease.phase = 'cancelled'
+    this.clearNeteaseQr(); this.changed()
+  }
+  private async pollNeteaseLogin(key: string, epoch: number, controller: AbortController): Promise<void> {
+    let cookies: Record<string, string> = {}
+    try {
+      await delay(this.options.firstPollMs, undefined, { signal: controller.signal })
+      while (this.neteaseCurrent(epoch)) {
+        if (Date.now() >= (this.state.netease.qrDeadline ?? 0)) { this.cancelNeteaseLogin(); this.state.netease.message = '二维码已过期，请重新扫码。'; this.changed(); return }
+        const response = await this.neteaseTransport!.call('qr_check', null, { key, type: 1 }, controller.signal)
+        if (!this.neteaseCurrent(epoch)) return
+        cookies = { ...cookies, ...response.cookies }; this.state.netease.qrChecks++
+        const code = parseNeteaseQrStatus(response.body)
+        if (code === 800) { this.cancelNeteaseLogin(); this.state.netease.message = '二维码已过期，请重新扫码。'; this.changed(); return }
+        if (code === 803) {
+          if (!cookies.MUSIC_U) throw new NeteaseError('RESPONSE_INVALID')
+          this.state.netease.phase = 'verifying'; this.changed()
+          const candidate: NeteaseSession = { schema: 1, uid: '1', nickname: null, cookies, savedAt: new Date().toISOString(), device: newNeteaseDevice() }
+          const identity = await this.neteaseTransport!.call('identity', candidate, {}, controller.signal)
+          const account = parseNeteaseIdentity(identity.body); Object.assign(candidate, account); candidate.cookies = { ...cookies, ...identity.cookies }
+          if (!this.neteaseCurrent(epoch)) return
+          this.neteaseSyncAbort?.abort(); await this.neteaseSyncJob
+          if (!this.neteaseCurrent(epoch)) return
+          const vip=this.cachedNeteaseVip(account.uid)
+          await this.neteaseVault!.save(candidate, () => this.neteaseCurrent(epoch), () => {
+            const lastSuccessAt=this.db.confirmNeteaseAccount(account)
+            this.neteaseSession = candidate
+            this.state.netease.sync={...emptyNeteaseSync(),lastSuccessAt}
+            this.state.activeProvider = 'netease'
+            Object.assign(this.state.netease, { phase: 'authenticated', authMode: 'qr', connected: true, hasStoredSession: true, account, cachedAccount: account, vip, message: null })
+            this.neteaseBeforeLogin = null; this.clearNeteaseQr()
+          })
+          if (!this.neteaseCurrent(epoch)) return
+          this.neteaseLoginAbort = null; this.changed(); void this.refreshNeteaseVip(); void this.syncNetease('login').catch(() => {}); return
+        }
+        this.state.netease.phase = code === 802 ? 'waiting_confirm' : 'waiting_scan'; this.changed()
+        await delay(this.options.pollMs, undefined, { signal: controller.signal })
+      }
+    } catch (error) {
+      if (!this.neteaseCurrent(epoch)) return
+      this.cancelNeteaseLogin(); this.state.netease.message = this.neteaseMessage(error); this.changed()
+    }
+  }
+  refreshNeteaseVip(): Promise<void> {
+    if (this.neteaseVipJob) return this.neteaseVipJob
+    const captured = this.neteaseSession
+    if (!this.hasNeteaseSession() || !captured) return Promise.resolve()
+    const previous = this.state.netease.vip ?? emptyNeteaseVip()
+    this.state.netease.vip = { ...previous, status: 'loading', message: null }; this.changed()
+    const job = (async () => {
+      try {
+        const vip = parseNeteaseVip(await this.callNetease('vip'))
+        if (this.neteaseSession !== captured || this.stopped) return
+        this.state.netease.vip = vip; this.db.setSetting('netease-vip-status:' + captured.uid, vip)
+      } catch (error) {
+        if (this.neteaseSession !== captured || this.stopped) return
+        this.state.netease.vip = { ...previous, status: 'error', message: this.neteaseMessage(error) }
+      } finally { this.changed() }
+    })()
+    this.neteaseVipJob = job
+    void job.finally(() => { if (this.neteaseVipJob === job) this.neteaseVipJob = null })
+    return job
+  }
+
   async connectNetease(uid: string): Promise<void> {
     const trimmed = typeof uid === 'string' ? uid.trim() : ''
     if (!/^[1-9]\d{0,17}$/.test(trimmed)) throw new AccountError('INVALID_UID')
-    this.db.setSetting('netease-connected', true)
+    this.cancelNeteaseLogin(); this.neteaseSyncAbort?.abort(); this.neteaseSession = null
+    await this.neteaseSyncJob; await this.neteaseCookieSaveTail; await this.neteaseVault?.clear()
     const accountInfo: NeteaseAccountInfo = { uid: trimmed, nickname: null }
-    this.db.setSetting('cached-netease-account', accountInfo)
-    this.db.selectNeteaseAccount(accountInfo)
+    const lastSuccessAt=this.db.confirmNeteaseAccount(accountInfo,true,'uid')
     this.state.activeProvider = 'netease'
     this.state.netease.connected = true
+    Object.assign(this.state.netease, { authMode: 'uid', phase: 'authenticated', hasStoredSession: false, vip: null })
+    this.state.netease.sync={...emptyNeteaseSync(),lastSuccessAt}
     this.state.netease.account = accountInfo
     this.state.netease.cachedAccount = accountInfo
     this.state.netease.message = null
@@ -839,11 +1059,15 @@ export class AccountController {
   }
 
   async logoutNetease(): Promise<void> {
+    this.cancelNeteaseLogin(); this.neteaseSession = null
     this.neteaseSyncAbort?.abort()
     await this.neteaseSyncJob
+    await this.neteaseCookieSaveTail; await this.neteaseVault?.clear()
     this.db.setSetting('netease-connected', false)
+    this.db.setSetting('netease-auth-mode', 'none')
     this.state.netease.connected = false
     this.state.netease.account = null
+    Object.assign(this.state.netease, { authMode: 'none', phase: 'logged_out', hasStoredSession: false, vip: null })
     this.state.netease.message = '已退出网易云，本地曲库仍可查看。'
     if (this.state.activeProvider === 'netease') {
       if (this.state.kugou.phase === 'authenticated' && this.state.kugou.account) {
@@ -869,10 +1093,17 @@ export class AccountController {
     if (!this.state.netease.connected || !this.state.netease.account?.uid) {
       return Promise.reject(new AccountError('ACCOUNT_REQUIRED'))
     }
-    if (!this.adapter) {
+    const session = this.hasNeteaseSession() ? this.neteaseSession : null
+    if (!this.adapter && !session) {
       return Promise.reject(new AccountError('ACCOUNT_NETWORK_ERROR'))
     }
     const uid = this.state.netease.account.uid
+    const official: NeteaseTransport = { call: async (operation, captured, params, signal) => {
+      if (captured !== this.neteaseSession) throw new NeteaseError('CANCELLED')
+      return { body: await this.callNetease(operation, params, signal), cookies: {} }
+    } }
+    const directory = (signal: AbortSignal) => session ? readNeteaseDirectory(official, session, signal) : this.adapter!.fetchUserPlaylists(uid, signal)
+    const playlist = (id: string, signal: AbortSignal) => session ? readNeteasePlaylist(official, session, id, signal) : this.adapter!.fetchPlaylistTracks(id, signal)
     const controller = new AbortController()
     this.neteaseSyncAbort = controller
     this.state.netease.sync = {
@@ -890,7 +1121,9 @@ export class AccountController {
 
     this.neteaseSyncJob = (async () => {
       try {
-        const initial = await this.adapter!.fetchUserPlaylists(uid, controller.signal)
+        const verify=async()=>{if(session){try{parseNeteaseIdentity(await this.callNetease('identity',{},controller.signal),uid)}catch(error){if(error instanceof NeteaseError&&error.code==='SESSION_INVALID')this.invalidateNetease();throw error}}}
+        await verify()
+        const initial = await directory(controller.signal)
         if (controller.signal.aborted || this.stopped) throw new AccountError('ACCOUNT_CANCELLED')
         if (!initial.playlists.length) throw new AccountError('EMPTY_ACCOUNT_LIBRARY')
 
@@ -917,6 +1150,7 @@ export class AccountController {
           coverUrl: string | null
           updateTime: number | null
           raw: unknown
+          preserveTracks?: boolean
           tracks: ReturnType<GdNeteaseAdapter['fetchPlaylistTracks']> extends Promise<infer T> ? T : never
         }> = []
 
@@ -925,15 +1159,20 @@ export class AccountController {
         for (const [order, p] of initial.playlists.entries()) {
           if (controller.signal.aborted || this.stopped) throw new AccountError('ACCOUNT_CANCELLED')
 
-          let tracks = this.db.getNeteasePlaylistCache(p.id, p.updateTime, p.trackCount)
+          const cacheId = session ? 'auth:' + uid + ':' + p.id : p.id
+          let preserveTracks = false
+          let tracks = this.db.getNeteasePlaylistCache(cacheId, p.updateTime, p.trackCount)
           if (!tracks) {
             try {
-              tracks = await this.adapter!.fetchPlaylistTracks(p.id, controller.signal)
+              tracks = await playlist(p.id, controller.signal)
               if (controller.signal.aborted || this.stopped) throw new AccountError('ACCOUNT_CANCELLED')
-              this.db.setNeteasePlaylistCache(p.id, p.updateTime, p.trackCount, tracks)
-            } catch {
+              this.db.setNeteasePlaylistCache(cacheId, p.updateTime, p.trackCount, tracks)
+            } catch (error) {
               if (controller.signal.aborted || this.stopped) throw new AccountError('ACCOUNT_CANCELLED')
-              tracks = this.db.getNeteasePlaylistCache(p.id, p.updateTime, p.trackCount) ?? []
+              if (error instanceof NeteaseError && ['SESSION_INVALID', 'RISK_BLOCKED', 'CANCELLED'].includes(error.code)) throw error
+              tracks = this.db.getNeteasePlaylistCache(cacheId, p.updateTime, p.trackCount)
+              preserveTracks = !tracks
+              tracks ??= []
               warnings.push(`歌单「${p.name}」获取失败，已保留现有数据`)
             }
           }
@@ -956,6 +1195,7 @@ export class AccountController {
             coverUrl: p.coverUrl,
             updateTime: p.updateTime,
             raw: p.raw,
+            preserveTracks,
             tracks: normalizedTracks
           })
 
@@ -966,13 +1206,15 @@ export class AccountController {
         this.state.netease.sync.phase = 'checking_directory'
         this.changed()
 
-        const last = await this.adapter!.fetchUserPlaylists(uid, controller.signal)
+        const last = await directory(controller.signal)
         if (controller.signal.aborted || this.stopped) throw new AccountError('ACCOUNT_CANCELLED')
         if (neteaseDirSignature(initial.playlists) !== neteaseDirSignature(last.playlists)) {
           throw new AccountError('DIRECTORY_CHANGED')
         }
+        await verify()
 
         const library = {
+          syncScope: session ? 'authenticated' as const : 'public_uid' as const,
           owner: this.state.netease.account!,
           at: new Date().toISOString(),
           collections,
@@ -992,7 +1234,7 @@ export class AccountController {
         }
         this.changed()
       } catch (error) {
-        const code = error instanceof AccountError ? error.code : error instanceof SourceError ? error.code : 'ACCOUNT_SYNC_FAILED'
+        const code = error instanceof AccountError || error instanceof NeteaseError ? error.code : error instanceof SourceError ? error.code : 'ACCOUNT_SYNC_FAILED'
         this.state.netease.sync.phase = code === 'ACCOUNT_CANCELLED' ? 'cancelled' : 'failed'
         this.state.netease.sync.error = accountMessage(error) ?? '网易云同步未能完成，已保留上次成功的曲库。'
         this.changed()
@@ -1007,6 +1249,7 @@ export class AccountController {
 
   close(): void {
     this.stopped = true
+    this.neteaseGeneration++; this.neteaseLoginAbort?.abort()
     this.generation++
     this.loginAbort?.abort()
     this.syncAbort?.abort()

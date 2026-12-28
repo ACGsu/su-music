@@ -14,6 +14,15 @@ export interface KugouQualityStep {
   kugouParam: '128' | '320' | 'flac'
   cacheQuality: AudioQuality
 }
+export type NeteaseLevel = 'standard' | 'higher' | 'exhigh' | 'lossless' | 'hires'
+export interface NeteaseQualityStep { level: NeteaseLevel; cacheQuality: AudioQuality }
+export function neteaseQualityPlan(requested: AudioQuality): NeteaseQualityStep[] {
+  const steps: Record<NeteaseLevel, AudioQuality> = { standard: 128, higher: 192, exhigh: 320, lossless: 740, hires: 999 }
+  const levels: NeteaseLevel[] = requested === 128 ? ['standard'] : requested === 740
+    ? ['lossless', 'exhigh', 'standard'] : requested === 999
+    ? ['hires', 'lossless', 'exhigh', 'standard'] : ['exhigh', 'higher', 'standard']
+  return levels.map(level => ({ level, cacheQuality: steps[level] }))
+}
 export function kugouQualityPlan(requested: AudioQuality): KugouQualityStep[] {
   if (requested === 128) return [{ quality: 128, kugouParam: '128', cacheQuality: 128 }]
   if (requested === 740 || requested === 999) {

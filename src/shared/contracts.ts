@@ -12,6 +12,7 @@ export const CHANNELS = Object.freeze({
   importShare: 'su:import-share', onlineSearch: 'su:online-search', librarySearch: 'su:library-search', matchTrack: 'su:match-track', checkResource: 'su:check-resource',
   login: 'su:login', cancelLogin: 'su:cancel-login', logout: 'su:logout', sync: 'su:sync', cancelSync: 'su:cancel-sync',
   refreshKugouVip: 'su:refresh-kugou-vip', claimDailyVip: 'su:claim-daily-vip',
+  startNeteaseLogin: 'su:start-netease-login', cancelNeteaseLogin: 'su:cancel-netease-login', refreshNeteaseVip: 'su:refresh-netease-vip',
   neteaseConnect: 'su:netease-connect', neteaseRefresh: 'su:netease-refresh', neteaseCancel: 'su:netease-cancel', neteaseLogout: 'su:netease-logout', switchAccount: 'su:switch-account',
   searchHistory: 'su:search-history', addSearchHistory: 'su:add-search-history', removeSearchHistory: 'su:remove-search-history', clearSearchHistory: 'su:clear-search-history',
   pin: 'su:pin',
@@ -102,6 +103,9 @@ export interface DesktopAPI {
   refreshKugouVip(): Promise<Result<AppState>>
   claimDailyVip(): Promise<Result<AppState>>
   connectNetease(uid: string): Promise<Result<AppState>>
+  startNeteaseLogin(): Promise<Result<AppState>>
+  cancelNeteaseLogin(): Promise<Result<AppState>>
+  refreshNeteaseVip(): Promise<Result<AppState>>
   refreshNetease(): Promise<Result<AppState>>
   cancelNeteaseSync(): Promise<Result<AppState>>
   logoutNetease(): Promise<Result<AppState>>

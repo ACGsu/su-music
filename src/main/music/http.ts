@@ -5,7 +5,7 @@ export type FetchFunction = typeof fetch
 const kugouAudioHost = (host: string): boolean => /^(?:fs(?:android|mobile|open|bss|sy|ios)?|webfs|sycdn|bssdlbig|sharefs|m\d+)(?:\.[a-z0-9-]+)?\.kugou\.com$/i.test(host)
 const audioHost = (host: string): boolean => ['music.126.net', 'music.163.com', 'music126.net'].some(domain => host === domain || host.endsWith('.' + domain)) || kugouAudioHost(host)
 const coverHost = (host: string): boolean => /(?:^|\.)(?:kugou\.com|kgimg\.com|music\.126\.net|126\.net|163\.com)$/.test(host)
-const neteaseHost = (host: string): boolean => ['music.163.com', 'y.music.163.com', '163cn.tv', '163.lu'].includes(host)
+const neteaseHost = (host: string): boolean => ['music.163.com', 'interface.music.163.com', 'interface3.music.163.com', 'y.music.163.com', '163cn.tv', '163.lu'].includes(host)
 
 export function checkedPublicUrl(input: string, scope: HttpScope): URL {
   let url: URL
@@ -50,8 +50,9 @@ export class PublicHttpClient {
     }
     throw new SourceError('SHARE_REDIRECT_INVALID')
   }
-  async text(address: string, scope: HttpScope, maxBytes = 2 * 1024 * 1024): Promise<{ text: string; finalUrl: string }> {
-    const response = await this.response(address, scope), chunks: Uint8Array[] = []
+  async text(address: string, scope: HttpScope, maxBytes = 2 * 1024 * 1024, externalSignal?: AbortSignal): Promise<{ text: string; finalUrl: string }> {
+    const signal = externalSignal ? AbortSignal.any([externalSignal, AbortSignal.timeout(this.timeoutMs)]) : undefined
+    const response = await this.response(address, scope, {}, signal), chunks: Uint8Array[] = []
     let count = 0
     try {
       if (response.body) for await (const chunk of response.body) {
@@ -62,8 +63,8 @@ export class PublicHttpClient {
     } catch (error) { if (error instanceof SourceError) throw error; throw new SourceError('SOURCE_TIMEOUT') }
     return { text: Buffer.concat(chunks).toString('utf8'), finalUrl: (response as Response & { publicFinalUrl: string }).publicFinalUrl }
   }
-  async json(address: string, scope: HttpScope, maxBytes = 2 * 1024 * 1024): Promise<unknown> {
-    const page = await this.text(address, scope, maxBytes)
+  async json(address: string, scope: HttpScope, maxBytes = 2 * 1024 * 1024, signal?: AbortSignal): Promise<unknown> {
+    const page = await this.text(address, scope, maxBytes, signal)
     try { return JSON.parse(page.text) as unknown } catch { throw new SourceError('SOURCE_RESPONSE_INVALID') }
   }
 }

@@ -10,7 +10,7 @@ import type { GdNeteaseAdapter } from '../music/gd.ts'
 import { PublicHttpClient } from '../music/http.ts'
 import { inspectAudioHeader } from '../music/audio.ts'
 import type { AudioHeader } from '../music/audio.ts'
-import type { InternalKugouSnapshot } from '../database.ts'
+import type { InternalKugouSnapshot, InternalNeteaseSnapshot } from '../database.ts'
 import type { PlaybackSources } from './source.ts'
 import type { SongCache } from './cache.ts'
 import { PlayerError, playerMessage } from './errors.ts'
@@ -19,10 +19,11 @@ const MAX_BYTES = 512 * 1024 * 1024
 const TERMINAL = new Set(['completed', 'cancelled', 'error'])
 type FileSource = { kind: 'file'; filename: string; size: number; mtime: number }
 type DownloadSource = FileSource | { kind: 'remote'; url: string; size: number | null; qualityCode: number | null; bitrate: number | null }
-interface Job { state: DownloadState; account: string; controller: AbortController; source: DownloadSource | null; pinned: string | null; currentId: string; origin: PlaybackNow; kugouSnapshot: InternalKugouSnapshot | null }
+interface Job { state: DownloadState; account: string; controller: AbortController; source: DownloadSource | null; pinned: string | null; currentId: string; origin: PlaybackNow; kugouSnapshot: InternalKugouSnapshot | null; neteaseSnapshot: InternalNeteaseSnapshot | null }
 interface DownloadDependencies {
   player: () => PlayerState; account: () => string; adapter: GdNeteaseAdapter; cache: SongCache; http: PublicHttpClient
   sources?: PlaybackSources; kugouSnapshot?: () => InternalKugouSnapshot | null
+  neteaseSnapshot?: () => InternalNeteaseSnapshot | null
   choosePath: (filename: string, format: string) => Promise<string | null>; changed: (state: DownloadState) => void
 }
 export function downloadFilename(title: string, artist: string | null, quality: string, format: string): string {
@@ -46,10 +47,12 @@ export class AudioDownloadService {
     if (previous && !TERMINAL.has(previous.state.phase) && !replace) throw new PlayerError('DOWNLOAD_BUSY')
     const player = this.deps.player(), now = replace ? previous.origin : player.now
     const kugouSnapshot = replace ? previous.kugouSnapshot : (now?.sourceKind === 'kugou' ? this.deps.kugouSnapshot?.() ?? null : null)
+    const neteaseSnapshot = replace ? previous.neteaseSnapshot : (now?.sourceKind === 'netease' ? this.deps.neteaseSnapshot?.() ?? null : null)
     if (!now || !replace && player.currentId !== request.currentId || (!now.candidate && !now.localId && !(now.sourceKind === 'kugou' && kugouSnapshot))) throw new PlayerError('TRACK_CHANGED')
     if (replace) this.cancel(previous.state.id)
-    const job: Job = { account: this.deps.account(), controller: new AbortController(), source: null, pinned: null, currentId: request.currentId, origin: structuredClone(now), kugouSnapshot: kugouSnapshot ? { ...kugouSnapshot } : null, state: {
+    const job: Job = { account: this.deps.account(), controller: new AbortController(), source: null, pinned: null, currentId: request.currentId, origin: structuredClone(now), kugouSnapshot: kugouSnapshot ? { ...kugouSnapshot } : null, neteaseSnapshot: neteaseSnapshot ? { ...neteaseSnapshot } : null, state: {
       id: randomUUID(), phase: 'preparing', title: now.title, artist: now.artist, requestedQuality: request.quality,
+      source: now.source,
       actualQuality: null, actualQualityText: '音质待确认', format: null, local: Boolean(now.localId), requiresConfirmation: false,
       receivedBytes: 0, totalBytes: null, filename: null, reason: null
     } }
@@ -62,13 +65,14 @@ export class AudioDownloadService {
         const header = this.fileHeader(local)
         this.setQuality(job, header, null, null)
         job.state.actualQualityText = header.bitrateKbps ? `${header.bitrateKbps} kbps · 原文件` : '原文件音质'
-      } else if (now.sourceKind === 'kugou') {
-        if (!job.kugouSnapshot || !this.deps.sources) throw new PlayerError('TRACK_CHANGED')
+      } else if (now.sourceKind === 'kugou' || now.sourceKind === 'netease') {
+        if (!this.deps.sources || now.sourceKind === 'kugou' && !job.kugouSnapshot || now.sourceKind === 'netease' && !job.neteaseSnapshot) throw new PlayerError('TRACK_CHANGED')
         // Strictly pinned to Kugou: never silently fall back to GD inside download.
-        const resolved = await this.deps.sources.resolveKugouStream(job.kugouSnapshot, request.quality, {
+        const options = {
           force: previous?.state.phase === 'error' && previous.currentId === request.currentId,
           signal: job.controller.signal
-        })
+        }
+        const resolved = now.sourceKind === 'netease' ? await this.deps.sources.resolveNeteaseStream(job.neteaseSnapshot!, request.quality, options) : await this.deps.sources.resolveKugouStream(job.kugouSnapshot!, request.quality, options)
         this.check(job)
         if (!resolved.ok) {
           throw new PlayerError(resolved.failure.code === 'ENCRYPTED_OR_UNSUPPORTED' ? 'MEDIA_NOT_AUDIO' : 'MEDIA_UNAVAILABLE')

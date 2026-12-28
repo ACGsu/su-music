@@ -50,6 +50,7 @@ onBeforeUnmount(()=>{generation++;unsubscribe?.()})
     <header><div><p class="eyebrow">SAVE MUSIC</p><h2 id="download-title">{{ state?.local?'另存为原文件':'下载歌曲' }}</h2></div><button class="icon-button" aria-label="关闭下载面板" autofocus @click="dialog?.close()"><Icon name="close" /></button></header>
     <div class="download-body">
       <h3 :title="state?.title" class="download-song-title">{{ state?.title??player?.now?.title??'准备歌曲' }}</h3><p class="source-note" :title="state?.artist??''">{{ state?.artist??'本地音频' }}</p>
+      <p v-if="state?.source" class="source-note" data-download-source>音源：{{ state.source }}</p>
       <label v-if="!state?.local" class="download-quality-select">下载音质<select v-model.number="quality" aria-label="下载音质" data-download-quality :disabled="busy||Boolean(running)" @change="prepare"><option v-for="item in AUDIO_QUALITIES" :key="item" :value="item">{{ AUDIO_QUALITY_LABELS[item] }}</option></select></label>
       <p v-else class="source-note">保存原始音频，不转换格式或音质。</p>
       <p v-if="state?.format" class="download-actual">{{ state.format }} · {{ state.actualQualityText }}</p>

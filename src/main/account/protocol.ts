@@ -61,11 +61,20 @@ export type KugouSongUrlFailureCode =
   | 'NETWORK_ERROR'
   | 'TIMEOUT'
   | 'CANCELLED'
+export interface KugouSongUrlDiag {
+  apiStatus: number | null
+  errcode: number | null
+  hasUrl: boolean
+  freePart: boolean
+  durSec: number
+  failProcess: 'pkg' | 'buy' | 'pkg_buy' | 'other' | 'none'
+}
 export interface KugouSongUrlFailure {
   ok: false
   code: KugouSongUrlFailureCode
   fatalForTrack: boolean
   message: string | null
+  diag?: KugouSongUrlDiag
 }
 export type KugouSongUrlResult = KugouSongUrlSuccess | KugouSongUrlFailure
 const KUGOU_SONG_URL_KEY_SALT = '57ae12eb6890223e355ccfcb74edf70d'
@@ -419,26 +428,33 @@ export function parseYouthDayVipResult(body: Record<string, unknown>): YouthDayV
 
 export function parseKugouSongUrl(body: Record<string, unknown>, meta: KugouAudioMeta, step: KugouQualityStep): KugouSongUrlResult {
   const errorCode = numericErrorCode(body)
-  if (errorCode === 20018) return { ok: false, code: 'SESSION_INVALID', fatalForTrack: true, message: '登录状态已失效，请重新扫码。' }
-  if (errorCode === 20028) return { ok: false, code: 'RISK_BLOCKED', fatalForTrack: true, message: '酷狗要求额外验证，请在官方客户端确认。' }
-
   const payload = body.url !== undefined ? body : (record(body.data) ?? body)
-  const failProcess = [body.fail_process, payload.fail_process]
+  const rawFail = [body.fail_process, payload.fail_process]
     .flatMap(v => Array.isArray(v) ? v : [v])
     .map(v => typeof v === 'string' ? v.toLowerCase() : '')
     .join(' ')
-  if (failProcess.includes('pkg') || failProcess.includes('buy')) {
-    return { ok: false, code: 'NO_PERMISSION', fatalForTrack: true, message: '当前账号无权播放该歌曲或音质。' }
-  }
-
+  const hasPkg = rawFail.includes('pkg')
+  const hasBuy = rawFail.includes('buy')
+  const failProcess: KugouSongUrlDiag['failProcess'] = hasPkg && hasBuy ? 'pkg_buy' : hasPkg ? 'pkg' : hasBuy ? 'buy' : rawFail.trim() ? 'other' : 'none'
   const rawUrls = Array.isArray(payload.url)
     ? payload.url
     : typeof payload.url === 'string' && payload.url.trim()
       ? [payload.url]
       : []
-  if (!rawUrls.length) {
-    return { ok: false, code: 'URL_UNAVAILABLE', fatalForTrack: false, message: '酷狗未返回可播放地址。' }
+  const freePart = isFlagOn(payload.free_part) || isFlagOn(body.free_part)
+  const rawDur = Number(payload.timeLength ?? payload.timelength ?? 0)
+  const durSec = Number.isFinite(rawDur) && rawDur > 0 ? Math.round(rawDur) : 0
+  const apiStatus = typeof body.status === 'number' && Number.isFinite(body.status) ? body.status : null
+  const diag: KugouSongUrlDiag = {
+    apiStatus,
+    errcode: errorCode,
+    hasUrl: rawUrls.some(item => typeof item === 'string' && item.trim().length > 0),
+    freePart,
+    durSec,
+    failProcess
   }
+  if (errorCode === 20018) return { ok: false, code: 'SESSION_INVALID', fatalForTrack: true, message: '登录状态已失效，请重新扫码。', diag }
+  if (errorCode === 20028) return { ok: false, code: 'RISK_BLOCKED', fatalForTrack: true, message: '酷狗要求额外验证，请在官方客户端确认。', diag }
 
   let validUrl: URL | null = null
   for (const candidate of rawUrls) {
@@ -451,7 +467,12 @@ export function parseKugouSongUrl(body: Record<string, unknown>, meta: KugouAudi
     }
   }
   if (!validUrl) {
-    return { ok: false, code: 'URL_UNAVAILABLE', fatalForTrack: false, message: '返回地址不在允许的官方音频域名内。' }
+    if (hasPkg || hasBuy) {
+      // Higher tiers (flac/320) often return status=2 pkg/buy for Concept TVIP accounts
+      // while 128 returns a full playable MP3 stream; allow fallback down to 128.
+      return { ok: false, code: 'NO_PERMISSION', fatalForTrack: step.kugouParam === '128', message: '当前账号无权播放该歌曲或音质。', diag }
+    }
+    return { ok: false, code: 'URL_UNAVAILABLE', fatalForTrack: false, message: rawUrls.length ? '返回地址不在允许的官方音频域名内。' : '酷狗未返回可播放地址。', diag }
   }
 
   let ext = String(payload.extName ?? payload.ext_name ?? '').trim().toLowerCase()
@@ -460,14 +481,14 @@ export function parseKugouSongUrl(body: Record<string, unknown>, meta: KugouAudi
     ext = match?.[1]?.toLowerCase() ?? ''
   }
   if (ext !== 'mp3' && ext !== 'flac' && ext !== 'wav') {
-    return { ok: false, code: 'ENCRYPTED_OR_UNSUPPORTED', fatalForTrack: true, message: '暂不支持加密或未知音频格式。' }
+    if (hasPkg || hasBuy) {
+      return { ok: false, code: 'NO_PERMISSION', fatalForTrack: true, message: '当前账号无权播放该歌曲或音质。', diag }
+    }
+    return { ok: false, code: 'ENCRYPTED_OR_UNSUPPORTED', fatalForTrack: true, message: '暂不支持加密或未知音频格式。', diag }
   }
 
-  const freePart = isFlagOn(payload.free_part) || isFlagOn(body.free_part)
-  const rawDur = Number(payload.timeLength ?? payload.timelength ?? 0)
-  const durSec = Number.isFinite(rawDur) && rawDur > 0 ? rawDur : 0
   if (freePart || (durSec > 0 && durSec <= 65 && meta.catalogDurationMs != null && meta.catalogDurationMs > 90_000)) {
-    return { ok: false, code: 'TRIAL_ONLY', fatalForTrack: true, message: '仅返回试听片段，当前账号暂无法完整播放。' }
+    return { ok: false, code: 'TRIAL_ONLY', fatalForTrack: true, message: '仅返回试听片段，当前账号暂无法完整播放。', diag }
   }
 
   const format = ext.toUpperCase() as 'MP3' | 'FLAC' | 'WAV'

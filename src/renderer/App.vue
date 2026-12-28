@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { kugouVipBadge } from '../shared/account.ts'
 import Icon from './components/Icon.vue'
 import HomePage from './components/HomePage.vue'
 import ShareImport from './components/ShareImport.vue'
@@ -277,21 +278,16 @@ const sidebarAccountConnected = computed(() => {
 })
 const sidebarVipBadge = computed<{ kind: 'restricted' | 'pending' | 'vip'; label: string; title: string } | null>(() => {
   const acc = state.value?.account
+  if(acc?.activeProvider==='netease'){
+    const netease=acc.netease, vip=netease.vip
+    if(netease.authMode!=='qr'||!netease.connected||!vip)return null
+    return {kind:vip.isVip?'vip':'pending',label:vip.isVip?'VIP':vip.status==='loaded'?'VIP 未开通':'VIP 待查',title:vip.isVip?`${vip.label||'黑胶 VIP'} · 到期 ${vip.expireAt||'未知'}`:vip.status==='loaded'?'当前网易云账号未开通黑胶 VIP':'网易云 VIP 状态待确认'}
+  }
   const kugou = acc?.kugou
   if (acc?.activeProvider !== 'kugou' || kugou?.phase !== 'authenticated') return null
   const vip = kugou.vip
   if (!vip || (kugou.platform !== 'concept' && vip.status !== 'loaded' && !vip.isVip && vip.claimPhase !== 'risk_blocked' && vip.claimedToday !== false)) return null
-  if (vip.claimPhase === 'risk_blocked') {
-    return { kind: 'restricted', label: 'VIP 受限', title: '每日 VIP 领取受限，点击前往账号与设置查看' }
-  }
-  if (vip.claimedToday === false) {
-    return { kind: 'pending', label: 'VIP 待领', title: '概念版每日 VIP 待领取，点击前往账号页' }
-  }
-  if (vip.isVip) {
-    const platformHint = kugou.platform === 'standard' ? '（当前标准版登录，需切换概念版扫码以用于概念版直连）' : ''
-    return { kind: 'vip', label: 'VIP', title: `${vip.vipTypeLabel || '概念版 VIP'} · 到期 ${vip.expireAt || '未知'}${platformHint}` }
-  }
-  return null
+  return kugouVipBadge(vip,kugou.platform)
 })
 
 const onlineKugouSource = computed(() => {
@@ -310,14 +306,18 @@ const onlineKugouSource = computed(() => {
     : null
   return {
     title: isConcept ? '酷狗概念版' : '酷狗标准版',
-    status: '已接入 · 优先直连',
+    status: '已接入',
     description: isConcept
-      ? '使用当前概念版账号直连原曲播放与下载，歌词取公开 LRC 原文；不可用、加密或试听片段自动回退 GD。'
-      : '使用当前标准版账号直连原曲播放与下载，歌词取公开 LRC 原文；不可用或无权限自动回退 GD。',
+      ? '使用当前概念版账号直连原曲，歌词取公开 LRC；不可用时按曲库优先级尝试其他音源。'
+      : '使用当前标准版账号直连原曲；仅使用当前账号的标准版权益，不可用时尝试其他音源。',
     warning
   }
 })
 const kugouAudioConnected = computed(() => state.value?.account?.kugou?.phase === 'authenticated')
+const neteaseAudioConnected = computed(() => state.value?.account?.netease?.authMode==='qr'&&state.value.account.netease.connected)
+const sourcePriorityText = computed(() => state.value?.account?.activeProvider==='netease'
+  ? '网易云曲库：网易云官方 → 酷狗 → GD 音乐台。分享歌单按原来源平台决定首选；完整缓存可离线播放。'
+  : '酷狗曲库：酷狗 → 网易云官方 → GD 音乐台。分享歌单按原来源平台决定首选；完整缓存可离线播放。')
 
 const canSwitchProvider = computed(() => {
   const acc = state.value?.account
@@ -1200,6 +1200,11 @@ onBeforeUnmount(() => {
         </section>
         <section class="settings-group" data-online-sources>
           <h2>在线音源</h2>
+          <p class="source-note" data-source-priority>{{ sourcePriorityText }}</p>
+          <div class="setting-row" data-online-source="netease">
+            <div><h3>网易云官方</h3><p>扫码后使用当前账号的播放权限、官方搜索和歌单同步。私密歌单按账号隔离，退出登录保留本地曲库与完整缓存。</p></div>
+            <span class="status-label">{{ neteaseAudioConnected ? '已接入' : '未扫码登录' }}</span>
+          </div>
           <div class="setting-row" data-online-source="kugou">
             <div>
               <h3>{{ onlineKugouSource.title }}</h3>
@@ -1211,10 +1216,10 @@ onBeforeUnmount(() => {
           <div class="setting-row" data-online-source="gd">
             <div>
               <h3>GD 音乐台 · 网易云</h3>
-              <p>GD音乐台(music.gdstudio.xyz) 提供在线搜索、网易云歌单资源与歌词解析。</p>
+              <p>GD音乐台(music.gdstudio.xyz) 提供备用搜索和网易云音频解析。</p>
               <p>候选匹配和资源读取分别检查，曲目版本差异会保留。</p>
             </div>
-            <span class="status-label">{{ kugouAudioConnected ? '已接入 · 备用回退' : '已接入' }}</span>
+            <span class="status-label">{{ kugouAudioConnected || neteaseAudioConnected ? '已接入 · 备用回退' : '已接入' }}</span>
           </div>
         </section>
         <CacheSettings :cache="playbackLibrary?.cache ?? null" @changed="cacheChanged" />
@@ -1339,6 +1344,8 @@ onBeforeUnmount(() => {
       :candidate="versionOpen.candidate"
       :locals="playbackLibrary?.local ?? []"
       :kugou-logged-in="kugouAudioConnected"
+      :netease-logged-in="neteaseAudioConnected"
+      :provider="state?.account?.activeProvider==='netease'?'netease':'kugou'"
       :original-track="originalForVersion"
       @close="versionOpen = null"
       @checked="matchChecked"

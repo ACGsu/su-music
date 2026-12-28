@@ -1,4 +1,5 @@
-import type { InternalKugouSnapshot, MusicDatabase } from '../database.ts'
+import type { InternalKugouSnapshot, InternalNeteaseSnapshot, MusicDatabase } from '../database.ts'
+import { parseNeteaseArtwork } from './gd.ts'
 import type { GdNeteaseAdapter } from './gd.ts'
 import type { CandidateId } from '../../shared/music.ts'
 import { candidateKey } from '../../shared/music.ts'
@@ -9,7 +10,7 @@ import { CoverImageStore, kugouCoverMetadata } from './covers.ts'
 import type { ImageSanitizer } from './covers.ts'
 import { PublicHttpClient, checkedPublicUrl } from './http.ts'
 import { SourceError } from './errors.ts'
-import { emptyLyrics, parseKugouLyrics } from './lyrics.ts'
+import { emptyLyrics, parseKugouLyrics, parseNeteaseLyrics } from './lyrics.ts'
 
 export interface ArtworkSource {
   identity: string
@@ -31,6 +32,7 @@ export class TrackMetadataService {
   private queue: MetadataJob[] = []
   private pending = new Map<string, { promise: Promise<unknown>; job: MetadataJob }>()
   private kugouSnapshotProvider: (() => InternalKugouSnapshot | null) | undefined
+  private neteaseSnapshotProvider: (() => InternalNeteaseSnapshot | null) | undefined
   private closed = false
   constructor(db: MusicDatabase, adapter: GdNeteaseAdapter, directory: string, sanitize: ImageSanitizer, http = new PublicHttpClient(), kugouSnapshotProvider?: () => InternalKugouSnapshot | null) {
     this.db = db; this.adapter = adapter; this.http = http; this.kugouSnapshotProvider = kugouSnapshotProvider
@@ -38,6 +40,33 @@ export class TrackMetadataService {
   }
   setKugouSnapshotProvider(provider: (() => InternalKugouSnapshot | null) | undefined): void {
     this.kugouSnapshotProvider = provider
+  }
+  setNeteaseSnapshotProvider(provider: (() => InternalNeteaseSnapshot | null) | undefined): void { this.neteaseSnapshotProvider = provider }
+  private neteaseCover(id: string): Promise<string | null> {
+    const cached = this.db.getSourceCache<{ url: string | null }>('netease-current-cover', id)
+    if(cached)return Promise.resolve(cached.url)
+    return this.schedule('netease-cover:' + id, 0, async () => {
+      try {
+        const url = new URL('https://music.163.com/api/song/detail/')
+        url.search = new URLSearchParams({ id, ids: '[' + id + ']' }).toString()
+        const cover = parseNeteaseArtwork(await this.http.json(url.href, 'netease'), id)
+        if(!this.closed)this.db.setSourceCache('netease-current-cover', id, { url: cover }, DAY)
+        return cover
+      } catch { return null }
+    })
+  }
+  private neteaseLyrics(id: string): Promise<TrackLyrics> {
+    const cached = this.db.getSourceCache<TrackLyrics>('netease-current-lyrics', id)
+    if(cached)return Promise.resolve(cached)
+    return this.schedule('netease-lyrics:' + id, 0, async () => {
+      try {
+        const url = new URL('https://music.163.com/api/song/lyric')
+        url.search = new URLSearchParams({ id, lv: '-1', kv: '-1', tv: '-1' }).toString()
+        const lyrics = parseNeteaseLyrics(await this.http.json(url.href, 'netease', 512 * 1024))
+        if(!this.closed)this.db.setSourceCache('netease-current-lyrics', id, lyrics, lyrics.state === 'unavailable' ? 30_000 : 365 * DAY)
+        return lyrics
+      } catch { return emptyLyrics('error', '暂未获取到歌词，请稍后重试。') }
+    })
   }
   close(): void { this.closed = true }
   readArtwork(key: string): Buffer | null { return this.images.read(key) }
@@ -197,6 +226,13 @@ export class TrackMetadataService {
     if (now.localId || original?.identity.startsWith('local:') && !now.candidate || entry?.target.kind === 'local') {
       return { currentId: player.currentId, identity, artworkUrl: null, lyrics: emptyLyrics('unavailable', '本地音频暂不提供在线歌词。') }
     }
+    if (now.sourceKind === 'netease') {
+      const snapshot = this.neteaseSnapshotProvider?.()
+      if(!snapshot)return { currentId: player.currentId, identity, artworkUrl: null, lyrics: emptyLyrics() }
+      const [coverUrl, lyrics] = await Promise.all([this.neteaseCover(snapshot.songId), this.neteaseLyrics(snapshot.songId)])
+      const artworkUrl = await this.artwork({ identity: 'netease:' + snapshot.songId, coverUrl, candidate: null, hash: null }, true)
+      return this.closed ? null : { currentId: player.currentId, identity, artworkUrl, lyrics }
+    }
     if (now.sourceKind === 'kugou') {
       const snapshot = this.kugouSnapshotProvider?.() ?? null
       const hash = snapshot?.hash ? snapshot.hash.toUpperCase() : original?.hash ?? null
@@ -204,7 +240,7 @@ export class TrackMetadataService {
         identity: hash ? 'kugou:' + hash : (original?.identity ?? identity),
         candidate: null,
         hash,
-        coverUrl: original?.coverUrl ?? null
+        coverUrl: original?.hash&&hash&&original.hash.toLowerCase()===hash.toLowerCase()?original.coverUrl:null
       }
       const durationMs = snapshot?.catalogDurationMs ?? now.catalogDurationMs ?? now.expectedDurationMs ?? null
       const [artworkUrl, lyrics] = await Promise.all([

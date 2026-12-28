@@ -1,5 +1,7 @@
 import {randomUUID} from 'node:crypto'
-import type {CatalogChange,InternalKugouSnapshot,MusicDatabase} from '../database.ts'
+import type {CatalogChange,InternalKugouSnapshot,InternalNeteaseSnapshot,MusicDatabase} from '../database.ts'
+import {parseInternalNeteaseSnapshot} from '../database.ts'
+import type {KugouSearchRecord} from '../music/kugou-search.ts'
 import type {SourceCandidate,TrackReference} from '../../shared/music.ts'
 import type {PlayerState,PlayerCommand,MediaEvent,QueueEntry,PlaybackTarget,HistoryEntry,PlaybackNow,CurrentTrackLocation} from '../../shared/playback.ts'
 import type {PlaybackAttempts} from '../music/gd.ts'
@@ -26,11 +28,13 @@ interface SavedSession {
     durationMs: number | null
     historyNow?: PlaybackNow
     kugouSnapshot?: InternalKugouSnapshot
+    neteaseSnapshot?: InternalNeteaseSnapshot
   }>
   currentId: string | null
   positionMs: number
   durationMs: number | null
   currentKugou?: InternalKugouSnapshot | null
+  currentNetease?: InternalNeteaseSnapshot | null
   now?: {
     title: string
     artist: string | null
@@ -42,7 +46,8 @@ interface SavedSession {
     collectionName: string | null
     binding: 'same' | 'alternative' | 'local' | 'direct'
     source?: string
-    sourceKind?: 'kugou' | 'gd' | 'local'
+    sourceKind?: 'netease' | 'kugou' | 'gd' | 'local'
+    sourceIdentityKey?: string
     downloadable?: boolean
     catalogDurationMs?: number | null
     candidate?: SourceCandidate | null
@@ -72,6 +77,19 @@ export class PlayerController {
   private skipKugou=false
   private currentKugou:InternalKugouSnapshot|null=null
   private queueKugou=new Map<string,InternalKugouSnapshot>()
+  private currentNetease:InternalNeteaseSnapshot|null=null
+  private historyKugou:InternalKugouSnapshot|null=null
+  private historyNetease:InternalNeteaseSnapshot|null=null
+  private queueNetease=new Map<string,InternalNeteaseSnapshot>()
+  private kugouOverrides=new Map<string,KugouSearchRecord>()
+  private neteaseAttempts=0
+  private gdAttempts=0
+  private recoveryTotal=0
+  private skipNetease=false
+  private skipGd=false
+  private resolveDeadline=0
+  private resolveAbort:AbortController|null=null
+  private pausedFailure:PlayerError|null=null
   private rateWaits=0
   private automatic=false
   private pass=new Set<string>()
@@ -118,12 +136,14 @@ export class PlayerController {
           collectionName:item.collectionName,
           durationMs:item.durationMs??null,
           ...(this.historyContext.has(item.id)?{historyNow:this.historyContext.get(item.id)!}:{}),
-          ...(this.queueKugou.has(item.id)?{kugouSnapshot:this.queueKugou.get(item.id)!}:{})
+          ...(this.queueKugou.has(item.id)?{kugouSnapshot:this.queueKugou.get(item.id)!}:{}),
+          ...(this.queueNetease.has(item.id)?{neteaseSnapshot:this.queueNetease.get(item.id)!}:{})
         })),
         currentId:this.state.currentId,
         positionMs:0,
         durationMs:this.state.durationMs,
         currentKugou:this.currentKugou,
+        currentNetease:this.currentNetease,
         now:this.state.now?{
           title:this.state.now.title,
           artist:this.state.now.artist,
@@ -136,6 +156,7 @@ export class PlayerController {
           binding:this.state.now.binding,
           source:this.state.now.source,
           ...(this.state.now.sourceKind?{sourceKind:this.state.now.sourceKind}:{}),
+          ...(this.state.now.sourceIdentityKey?{sourceIdentityKey:this.state.now.sourceIdentityKey}:{}),
           ...(this.state.now.downloadable!==undefined?{downloadable:this.state.now.downloadable}:{}),
           ...(this.state.now.catalogDurationMs!==undefined?{catalogDurationMs:this.state.now.catalogDurationMs}:{}),
           candidate:this.state.now.candidate,
@@ -155,6 +176,8 @@ export class PlayerController {
         if(!item||typeof item!=='object'||typeof item.id!=='string'||!item.target||typeof item.target!=='object'||typeof item.target.kind!=='string')continue
         try{item.target=validatePlaybackTarget(item.target)}catch{continue}
         const savedSnap=validKugouSnapshot(item.kugouSnapshot)
+        const savedNetease=parseInternalNeteaseSnapshot(item.neteaseSnapshot)
+        if(savedNetease)this.queueNetease.set(item.id,savedNetease)
         if(savedSnap)this.queueKugou.set(item.id,savedSnap)
         const context=item.historyNow
         if(context&&typeof context==='object'&&typeof context.title==='string'){
@@ -162,7 +185,8 @@ export class PlayerController {
             context.candidate.providerId===item.target.candidate.providerId&&context.candidate.sourceId===item.target.candidate.sourceId&&context.candidate.trackId===item.target.candidate.trackId
           const sameLocal=item.target.kind==='local'&&context.localId===item.target.localId
           const sameKugou=Boolean(savedSnap&&context.sourceKind==='kugou')
-          if(sameCandidate||sameLocal||sameKugou){
+          const sameNetease=Boolean(savedNetease&&context.sourceKind==='netease')
+          if(sameCandidate||sameLocal||sameKugou||sameNetease){
             if(sameCandidate)this.sources.rememberSnapshot(context.candidate!)
             this.historyContext.set(item.id,structuredClone(context))
           }
@@ -171,7 +195,7 @@ export class PlayerController {
         try{
           meta=this.sources.describe(item.target)
         }catch{
-          if(!savedSnap&&(item.target.kind==='original'||item.target.kind==='local'))continue
+          if(!savedSnap&&!savedNetease&&(item.target.kind==='original'||item.target.kind==='local'))continue
           meta={
             title:typeof item.title==='string'?item.title:'未知曲目',
             artist:typeof item.artist==='string'?item.artist:null,
@@ -189,6 +213,7 @@ export class PlayerController {
       const currentEntry=(typeof saved.currentId==='string'&&restoredQueue.find(e=>e.id===saved.currentId))||restoredQueue[0]
       this.state.currentId=currentEntry?.id??null
       this.currentKugou=validKugouSnapshot(saved.currentKugou)??(currentEntry?this.queueKugou.get(currentEntry.id)??null:null)
+      this.currentNetease=parseInternalNeteaseSnapshot(saved.currentNetease)??(currentEntry?this.queueNetease.get(currentEntry.id)??null:null)
       const durationMs=typeof saved.durationMs==='number'&&Number.isFinite(saved.durationMs)?saved.durationMs:(currentEntry?.durationMs??null)
       this.state.durationMs=durationMs
       this.state.positionMs=0
@@ -215,6 +240,7 @@ export class PlayerController {
             binding:saved.now.binding||'direct',
             source:saved.now.source||'上次播放',
             ...(saved.now.sourceKind?{sourceKind:saved.now.sourceKind}:{}),
+            ...(saved.now.sourceIdentityKey?{sourceIdentityKey:saved.now.sourceIdentityKey}:{}),
             ...(saved.now.downloadable!==undefined?{downloadable:saved.now.downloadable}:{}),
             ...(saved.now.catalogDurationMs!==undefined?{catalogDurationMs:saved.now.catalogDurationMs}:{}),
             format:null,
@@ -247,6 +273,7 @@ export class PlayerController {
       }
       const historyNow=currentEntry?this.historyContext.get(currentEntry.id):null
       if(historyNow)this.state.now={...structuredClone(historyNow),fromCache:true}
+      if(currentEntry&&this.state.now&&(this.currentNetease||this.currentKugou))this.historyContext.set(currentEntry.id,structuredClone(this.state.now))
       this.state.phase='idle'
       this.state.desiredPlaying=false
       this.state.media=null
@@ -255,13 +282,14 @@ export class PlayerController {
   private clock():number{return(this.options.now??Date.now)()}
   snapshot():PlayerState{return structuredClone(this.state)}
   currentKugouSnapshot():InternalKugouSnapshot|null{return this.currentKugou?{...this.currentKugou}:null}
+  currentNeteaseSnapshot():InternalNeteaseSnapshot|null{return this.currentNetease?{...this.currentNetease}:null}
   locateCurrentTrack(collectionId:string):CurrentTrackLocation{
     const current=this.current()
     if(!current||this.db.currentAccountKey()!==this.accountKey)return{currentId:null,position:null}
     const reference=current.target.kind==='original'?current.target.reference:null
     if(reference?.collectionId===collectionId&&this.signatures.get(current.id)===this.db.originalSignature(reference)&&this.db.getOriginal(reference))return{currentId:current.id,position:reference.position}
     const now=this.state.now??this.historyContext.get(current.id)??null
-    const identity=this.sources.identity(current.target,now,this.overrides.get(current.id),this.currentKugou??this.queueKugou.get(current.id)??null)
+    const identity=this.sources.identity(current.target,now,this.overrides.get(current.id),this.currentKugou??this.queueKugou.get(current.id)??null,this.currentNetease??this.queueNetease.get(current.id)??null)
     const preferred=now?.reference?.collectionId===collectionId?now.reference.position:undefined
     return{currentId:current.id,position:this.db.findPlaybackPosition(collectionId,identity,preferred)}
   }
@@ -271,7 +299,8 @@ export class PlayerController {
     this.changed(this.snapshot())
   }
   private clearTimer():void{if(this.timer)clearTimeout(this.timer);this.timer=null}
-  private release():void{this.clearTimer();this.pausedAt=null;if(this.state.media)this.media.revoke(this.state.media.id);this.state.media=null}
+  private release():void{this.clearTimer();this.resolveAbort?.abort();this.resolveAbort=null;this.pausedAt=null;if(this.state.media)this.media.revoke(this.state.media.id);this.state.media=null}
+  private resetRecovery():void{this.pausedFailure=null;this.neteaseAttempts=0;this.kugouAttempts=0;this.gdAttempts=0;this.recoveryTotal=0;this.skipNetease=false;this.skipKugou=false;this.skipGd=false;this.resolveDeadline=Date.now()+25_000}
   private current():QueueEntry|null{return this.state.queue.find(item=>item.id===this.state.currentId)??null}
   private makeEntry(target:PlaybackTarget):QueueEntry{
     const entry={id:randomUUID(),target:structuredClone(target),...this.sources.describe(target)}
@@ -303,6 +332,7 @@ export class PlayerController {
     this.state={...emptyPlayer(),mode,historyRevision:revision,selectedQuality:this.db.getPreferences().defaultPlaybackQuality};this.accountKey=key
     this.qualities.clear()
     this.currentKugou=null;this.queueKugou.clear();this.kugouAttempts=0;this.skipKugou=false
+    this.currentNetease=null;this.queueNetease.clear();this.kugouOverrides.clear();this.resetRecovery()
     this.overrides.clear();this.signatures.clear();this.historyContext.clear();this.shuffleVisited.clear();this.navigation=[];this.navigationIndex=-1;this.history=null
     this.restoreSession()
     this.emit()
@@ -338,6 +368,7 @@ export class PlayerController {
       case'seek':this.seek(command.positionMs);break
       case'mode':this.state.mode=command.mode;this.db.setSetting('playback-mode',command.mode);this.shuffleVisited.clear();this.emit();break
       case'quality':{
+        this.resetRecovery()
         const current=this.current()
         if(!current||current.id!==command.currentId)throw new PlayerError('TRACK_CHANGED')
         if(this.state.now?.localId||current.target.kind==='local')throw new PlayerError('LOCAL_QUALITY_FIXED')
@@ -356,11 +387,12 @@ export class PlayerController {
       case'queue_remove':{
         const index=this.state.queue.findIndex(item=>item.id===command.id);if(index<0)break
         const wasCurrent=this.state.currentId===command.id,wanted=this.state.desiredPlaying
-        this.state.queue.splice(index,1);this.overrides.delete(command.id);this.signatures.delete(command.id);this.historyContext.delete(command.id);this.qualities.delete(command.id);this.queueKugou.delete(command.id)
+        this.state.queue.splice(index,1);this.overrides.delete(command.id);this.signatures.delete(command.id);this.historyContext.delete(command.id);this.qualities.delete(command.id);this.queueKugou.delete(command.id);this.queueNetease.delete(command.id);this.kugouOverrides.delete(command.id)
         if(wasCurrent){this.currentKugou=null;this.flushHistory();this.generation++;this.release();const next=this.state.queue[index]??this.state.queue[0];if(next&&wanted)this.begin(next,true);else{this.state.currentId=null;this.state.now=null;this.state.positionMs=0;this.state.durationMs=null;this.state.desiredPlaying=false;this.state.phase='idle';this.emit()}}
         else this.emit();break
       }
       case'choose':{
+        const existing=this.current();if(existing)this.kugouOverrides.delete(existing.id)
         const candidate=this.sources.choose(command.reference,command.candidate,command.persistence),target:PlaybackTarget={kind:'original',reference:command.reference}
         if(command.persistence==='remember')this.refreshQueueMetadata(target)
         const current=this.current()
@@ -374,6 +406,14 @@ export class PlayerController {
         if(current&&sameReference(current.target,target)){this.overrides.delete(current.id);this.begin(current,false)}else this.replace([this.makeEntry(target)],0)
         break
       }
+      case'choose_kugou':{
+        const record=this.sources.chooseKugou(command.reference,command.id,command.persistence),target:PlaybackTarget={kind:'original',reference:command.reference}
+        this.revision();this.refreshQueueMetadata(target)
+        let current=this.current()
+        if(!current||!sameReference(current.target,target)){current=this.makeEntry(target);if(command.persistence==='once')this.kugouOverrides.set(current.id,record);this.replace([current],0)}
+        else{this.overrides.delete(current.id);if(command.persistence==='once')this.kugouOverrides.set(current.id,record);else this.kugouOverrides.delete(current.id);this.begin(current,false)}
+        break
+      }
       case'restore_original':{
         this.sources.restore(command.reference);this.revision()
         const current=this.current(),target:PlaybackTarget={kind:'original',reference:command.reference}
@@ -381,7 +421,7 @@ export class PlayerController {
         for(const item of this.state.queue)if(sameReference(item.target,target))this.overrides.delete(item.id)
         if(current&&sameReference(current.target,target))this.begin(current,false);else this.emit();break
       }
-      case'retry':{const current=this.current();if(current)this.resumeEntry(current,true,false,this.state.phase!=='needs_review');break}
+      case'retry':{this.resetRecovery();const current=this.current();if(current)this.resumeEntry(current,true,false,this.state.phase!=='needs_review');break}
     }
     this.saveSession()
     return this.snapshot()
@@ -392,10 +432,14 @@ export class PlayerController {
     for(const id of this.historyContext.keys())if(!keep.has(id))this.historyContext.delete(id)
     for(const id of this.qualities.keys())if(!keep.has(id))this.qualities.delete(id)
     for(const id of this.queueKugou.keys())if(!keep.has(id))this.queueKugou.delete(id)
+    for(const id of this.queueNetease.keys())if(!keep.has(id))this.queueNetease.delete(id)
+    for(const id of this.kugouOverrides.keys())if(!keep.has(id))this.kugouOverrides.delete(id)
     const entry=queue[index];if(entry)this.begin(entry,automatic)
   }
   private control(action:'resume'|'pause'|'next'|'previous'|'stop'):void{
     if(action==='stop'){
+      this.pausedFailure=null
+      this.currentNetease=null
       this.flushHistory();this.currentKugou=null;this.kugouAttempts=0;this.skipKugou=false;this.generation++;this.release();this.state.phase='idle';this.state.desiredPlaying=false;this.state.currentId=null;this.state.now=null;this.state.positionMs=0;this.state.durationMs=null;this.state.reason=null;this.state.retryAt=null;this.emit();return
     }
     if(action==='pause'){
@@ -408,6 +452,9 @@ export class PlayerController {
     }
     if(action==='resume'){
       const current=this.current()??this.state.queue[0];if(!current)return
+      if(this.state.phase==='error'||this.state.phase==='needs_review')this.resetRecovery()
+      if(this.pausedFailure&&!this.state.now?.localId){const failure=this.pausedFailure;this.pausedFailure=null;this.state.desiredPlaying=true;this.mediaFailed(failure);return}
+      this.pausedFailure=null
       const pausedAt=this.pausedAt;this.pausedAt=null
       if(!this.state.media){
         if(this.state.phase==='resolving'){this.state.desiredPlaying=true;this.emit()}
@@ -438,16 +485,17 @@ export class PlayerController {
   private resumeEntry(entry:QueueEntry,force:boolean,recovery:boolean,preservePosition=true):void{
     const duration=this.state.durationMs??this.state.now?.observedDurationMs??this.state.now?.expectedDurationMs??entry.durationMs
     const atEnd=this.state.phase==='ended'||(duration!==null&&duration>0&&this.state.positionMs>=Math.max(0,duration-1000))
-    if(!preservePosition||atEnd||this.state.positionMs<=0||this.state.currentId!==entry.id){
+    if(!preservePosition||atEnd||this.state.phase==='idle'||this.state.currentId!==entry.id){
       this.begin(entry,false,force,false)
       return
     }
-    this.flushHistory();this.release();this.generation++;this.attempts={used:0,limit:qualityFallbacks(this.state.selectedQuality).length};this.kugouAttempts=0;this.skipKugou=false;this.rateWaits=0;this.automatic=false
+    this.flushHistory();this.release();this.generation++;this.attempts={used:0,limit:qualityFallbacks(this.state.selectedQuality).length};this.rateWaits=0;this.automatic=false
     this.pass.clear();this.state.skipped=[];this.lastPosition=this.state.positionMs;this.lastProgressAt=this.clock()
     this.state.currentId=entry.id;this.state.phase='resolving';this.state.desiredPlaying=true;this.state.seekToMs=this.state.positionMs;this.state.seekSerial++;this.state.reason=null;this.state.retryAt=null
     this.emit();void this.resolveCurrent(force,recovery)
   }
   private begin(entry:QueueEntry,automatic:boolean,force=false,recordNavigation=true):void{
+    this.resetRecovery();this.currentNetease=this.queueNetease.get(entry.id)??null
     this.flushHistory();this.release();this.generation++;this.state.selectedQuality=this.qualities.get(entry.id)??this.db.getPreferences().defaultPlaybackQuality;this.state.qualityWarning=null
     this.attempts={used:0,limit:qualityFallbacks(this.state.selectedQuality).length};this.kugouAttempts=0;this.skipKugou=false;this.currentKugou=this.queueKugou.get(entry.id)??null;this.rateWaits=0;this.automatic=automatic
     if(!automatic){this.pass.clear();this.state.skipped=[]}
@@ -458,14 +506,18 @@ export class PlayerController {
   }
   private async resolveCurrent(force:boolean,recovery:boolean):Promise<void>{
     const epoch=this.generation,entry=this.current();if(!entry)return
+    this.resolveAbort?.abort();const controller=new AbortController();this.resolveAbort=controller
+    if(!this.resolveDeadline||recovery)this.resolveDeadline=Date.now()+25_000
     try{
       const context=this.historyContext.get(entry.id)
       const savedKugou=this.queueKugou.get(entry.id)??null
+      const savedNetease=this.queueNetease.get(entry.id)??null
       if(context?.localId&&!this.sources.localMatches(context))throw new PlayerError('LOCAL_FILE_MISSING')
-      if(entry.target.kind==='original'&&!(savedKugou&&context)&&this.signatures.get(entry.id)!==this.db.originalSignature(entry.target.reference))throw new PlayerError('TRACK_CHANGED')
-      const resolved=await this.sources.resolve(entry.target,{attempts:this.attempts,quality:this.state.selectedQuality,force,recovery,override:this.overrides.get(entry.id),isCurrent:()=>epoch===this.generation,skipKugou:this.skipKugou,kugouSnapshot:savedKugou})
+      if(entry.target.kind==='original'&&!((savedKugou||savedNetease)&&context)&&this.signatures.get(entry.id)!==this.db.originalSignature(entry.target.reference))throw new PlayerError('TRACK_CHANGED')
+      const resolved=await this.sources.resolve(entry.target,{attempts:this.attempts,quality:this.state.selectedQuality,force,recovery,override:this.overrides.get(entry.id),kugouOverride:this.kugouOverrides.get(entry.id),isCurrent:()=>epoch===this.generation,skipKugou:this.skipKugou,skipNetease:this.skipNetease,skipGd:this.skipGd,preferredKind:recovery&&(this.state.now?.sourceKind==='netease'||this.state.now?.sourceKind==='kugou')?this.state.now.sourceKind:undefined,kugouSnapshot:savedKugou,neteaseSnapshot:savedNetease,historyKind:context?.sourceKind,historyNow:context??(recovery?this.state.now:null),signal:controller.signal,deadline:this.resolveDeadline})
       if(epoch!==this.generation)return
       if(resolved.kugouSnapshot){this.currentKugou=resolved.kugouSnapshot;this.queueKugou.set(entry.id,resolved.kugouSnapshot)}else{this.currentKugou=null}
+      if(resolved.neteaseSnapshot){this.currentNetease=resolved.neteaseSnapshot;this.queueNetease.set(entry.id,resolved.neteaseSnapshot)}else{this.currentNetease=null}
       if(context)resolved.now={...resolved.now,title:context.title,artist:context.artist,album:context.album,version:context.version,reference:context.reference,original:context.original,collectionName:context.collectionName,binding:context.binding,expectedDurationMs:resolved.now.expectedDurationMs??context.observedDurationMs??null}
       const media=this.media.register(resolved.stream)
       this.state.now=resolved.now;this.state.media=media;this.state.phase=this.state.desiredPlaying?'loading':'paused';this.state.reason=null;this.state.retryAt=null
@@ -474,7 +526,7 @@ export class PlayerController {
       if(epoch!==this.generation)return
       if(error instanceof SourceError&&error.code==='SOURCE_RATE_LIMITED'&&this.rateWaits<1&&this.attempts.used<this.attempts.limit){
         const retryAt=Math.max(this.clock()+100,error.retryAt??this.clock()+60000)
-        if(retryAt-this.clock()<=300000){
+        if(retryAt<=this.resolveDeadline){
           this.rateWaits++;this.state.phase='waiting_retry';this.state.retryAt=retryAt;this.state.reason='音源请求较多，等待额度恢复。可暂停或切换歌曲。';this.emit()
           this.clearTimer();if(this.state.desiredPlaying)this.timer=setTimeout(()=>{this.timer=null;if(epoch!==this.generation)return;this.state.phase='resolving';this.emit();void this.resolveCurrent(force,recovery)},retryAt-this.clock()+30)
           return
@@ -492,13 +544,14 @@ export class PlayerController {
     if(event.durationMs!==null){
       this.state.durationMs=event.durationMs
       if(this.state.now)this.state.now.observedDurationMs=event.durationMs
-      if(this.state.now?.sourceKind==='kugou'){
+      if(this.state.now?.sourceKind==='kugou'||this.state.now?.sourceKind==='netease'){
         const expected=this.state.now.expectedDurationMs
         const catalog=this.state.now.catalogDurationMs??null
         const isTrial=event.durationMs<=65_000&&catalog!==null&&catalog>90_000
         const badResourceDur=expected!=null&&Math.abs(event.durationMs-expected)>2000
         if(isTrial||badResourceDur){
           if(this.currentKugou)this.sources.invalidateKey('kugou:'+this.currentKugou.hash.toLowerCase())
+          if(this.currentNetease)this.sources.invalidateKey('netease:'+this.currentNetease.songId)
           this.mediaFailed(new PlayerError('MEDIA_DURATION_MISMATCH',true))
           return
         }
@@ -513,13 +566,14 @@ export class PlayerController {
       case'metadata':this.state.phase=this.state.desiredPlaying?'loading':'paused';this.saveSession();break
       case'playing':{
         if(!this.state.desiredPlaying)return
-        this.clearTimer();this.pausedAt=null;this.attempts={used:0,limit:qualityFallbacks(this.state.selectedQuality).length};this.kugouAttempts=0;this.rateWaits=0
+        this.clearTimer();this.pausedAt=null;this.rateWaits=0;this.attempts={used:0,limit:qualityFallbacks(this.state.selectedQuality).length}
         this.state.phase='playing';this.state.reason=null;this.pass.clear();this.shuffleVisited.add(this.state.currentId!)
         const current=this.current()
         let catalogChanged=false
         if(current?.target.kind==='original'&&this.db.clearIssue(current.target.reference))catalogChanged=true
         if(this.state.now?.sourceKind==='kugou'&&this.currentKugou){this.db.markKugouPlayable(this.currentKugou.hash);catalogChanged=true}
-        if(!this.historyStarted&&this.state.now&&current){this.historyStarted=true;this.history={id:randomUUID(),at:new Date(this.clock()).toISOString(),target:structuredClone(current.target),now:structuredClone(this.state.now),playedMs:0,completed:false};this.revision();this.flushHistory()}
+        if(!this.historyStarted&&this.state.now&&current){this.historyKugou=this.currentKugou;this.historyNetease=this.currentNetease;this.historyStarted=true;this.history={id:randomUUID(),at:new Date(this.clock()).toISOString(),target:structuredClone(current.target),now:structuredClone(this.state.now),playedMs:0,completed:false};this.revision();this.flushHistory()}
+        if(this.history&&this.state.now){this.history.now=structuredClone(this.state.now);this.historyKugou=this.currentKugou;this.historyNetease=this.currentNetease;this.flushHistory()}
         else if(catalogChanged)this.revision()
         this.lastPosition=event.positionMs;this.lastProgressAt=this.clock();this.saveSession();break
       }
@@ -553,17 +607,32 @@ export class PlayerController {
   private mediaFailed(error:PlayerError):void{
     if(error.code==='MEDIA_PLAY_BLOCKED'){this.state.desiredPlaying=false;this.state.phase='paused';if(this.pausedAt===null)this.pausedAt=this.clock();this.state.reason=playerMessage(error);this.clearTimer();this.emit();return}
     if(!this.state.desiredPlaying&&this.state.phase==='paused'){
+      this.pausedFailure=error
       this.flushHistory();this.release();this.generation++;this.state.reason=null;this.saveSession();this.emit();return
     }
-    if(this.currentKugou&&this.kugouAttempts<2){
+    if(this.recoveryTotal>=4){this.failed(error);return}
+    if(this.currentNetease&&!this.skipNetease&&this.neteaseAttempts<2){
+      this.recoveryTotal++;this.neteaseAttempts++
+      if(this.state.now?.fromCache||error.code==='MEDIA_DURATION_MISMATCH')this.sources.invalidateKey('netease:'+this.currentNetease.songId)
+      if(this.neteaseAttempts>=2)this.skipNetease=true
+      this.release();this.generation++;this.state.phase='resolving';this.state.reason='正在重新获取播放资源…';this.emit();void this.resolveCurrent(true,true);return
+    }
+    if(this.currentKugou&&!this.skipKugou&&this.kugouAttempts<2){
+      this.recoveryTotal++
       this.kugouAttempts++
       if(this.state.now?.fromCache||error.code==='MEDIA_DURATION_MISMATCH')this.sources.invalidateKey('kugou:'+this.currentKugou.hash.toLowerCase())
       if(this.kugouAttempts>=2)this.skipKugou=true
       this.release();this.generation++;this.state.phase='resolving';this.state.reason='正在重新获取播放资源…';this.emit();void this.resolveCurrent(true,true);return
     }
-    if(this.state.now?.candidate&&this.attempts.used<this.attempts.limit){
+    if(this.state.now?.sourceKind==='gd'&&this.state.now.candidate&&this.gdAttempts<1){
+      this.gdAttempts++;this.attempts={used:0,limit:qualityFallbacks(this.state.selectedQuality).length}
+      this.recoveryTotal++
       const candidate=this.state.now.candidate;if(this.state.now.fromCache||error.code==='MEDIA_DURATION_MISMATCH')this.sources.invalidate(candidate)
       this.release();this.generation++;this.state.phase='resolving';this.state.reason='正在重新获取播放资源…';this.emit();void this.resolveCurrent(true,true);return
+    }
+    if(this.state.now?.sourceKind==='gd'&&!this.skipGd){
+      this.recoveryTotal++;this.skipGd=true
+      this.release();this.generation++;this.state.phase='resolving';this.state.reason='正在尝试其他音源…';this.emit();void this.resolveCurrent(true,true);return
     }
     this.failed(error)
   }
@@ -599,14 +668,20 @@ export class PlayerController {
   }
   private flushHistory():void{
     if(!this.history)return
-    if(this.state.now)this.history.now=structuredClone(this.state.now)
-    this.db.addHistory(this.history,this.accountKey,this.currentKugou);this.lastHistorySave=this.clock()
+    if(this.state.now&&this.state.phase==='playing')this.history.now=structuredClone(this.state.now)
+    this.db.addHistory(this.history,this.accountKey,this.historyKugou,this.historyNetease);this.lastHistorySave=this.clock()
   }
   clearHistory():void{this.history=null;this.historyStarted=true;this.db.clearHistory();this.revision();this.emit()}
   libraryChanged():void{this.revision();this.saveSession();this.emit()}
   private historyEntry(id:string):QueueEntry{
     const internal=this.db.getInternalHistoryEntry(id);if(!internal)throw new PlayerError('TRACK_NOT_FOUND')
-    const history=internal.entry,kugouSnapshot=internal.kugouSnapshot
+    const history=internal.entry,kugouSnapshot=internal.kugouSnapshot,neteaseSnapshot=internal.neteaseSnapshot
+    if(neteaseSnapshot){
+      let entry:QueueEntry
+      try{entry=this.makeEntry(history.target)}catch{entry={id:randomUUID(),target:structuredClone(history.target),title:history.now.title,artist:history.now.artist,collectionName:history.now.collectionName,durationMs:history.now.observedDurationMs??history.now.expectedDurationMs}}
+      Object.assign(entry,{title:history.now.title,artist:history.now.artist,collectionName:history.now.collectionName,durationMs:history.now.observedDurationMs??history.now.expectedDurationMs})
+      this.queueNetease.set(entry.id,neteaseSnapshot);this.historyContext.set(entry.id,structuredClone(history.now));return entry
+    }
     let target:PlaybackTarget|null=null
     if(history.now.candidate){this.sources.rememberSnapshot(history.now.candidate);target={kind:'candidate',candidate:{providerId:history.now.candidate.providerId,sourceId:history.now.candidate.sourceId,trackId:history.now.candidate.trackId}}}
     else if(history.now.localId){if(!this.sources.localMatches(history.now))throw new PlayerError('LOCAL_FILE_MISSING');target={kind:'local',localId:history.now.localId}}

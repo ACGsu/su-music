@@ -5,6 +5,8 @@ import { createHash } from 'node:crypto'
 import { pathToFileURL } from 'node:url'
 import { MusicDatabase } from './database.ts'
 import { CredentialVault } from './vault.ts'
+import type { EncryptionCodec } from './vault.ts'
+import { NeteaseHttpTransport } from './account/netease-protocol.ts'
 import { LocalLog } from './logging.ts'
 import { APP_URL, DEVELOPMENT_URL, PRODUCTION_CSP, assetPath, isTrustedPage, safeCode } from './security.ts'
 import { CHANNELS, validateKugouPlatform, validatePreferencesPatch } from '../shared/contracts.ts'
@@ -23,7 +25,7 @@ import { TrackMetadataService } from './music/metadata.ts'
 import { currentMetadataIdentity } from '../shared/metadata.ts'
 import { AccountController, accountMessage } from './account/controller.ts'
 import { KugouHttpTransport } from './account/protocol.ts'
-import {P2SmokeTransport,runP2Smoke} from './account-smoke.ts'
+import {P2SmokeTransport,NeteaseSmokeTransport,runP2Smoke} from './account-smoke.ts'
 import {recordP2State} from './p2-observer.ts'
 import {SongCache} from './player/cache.ts'
 import {MediaRegistry} from './player/media.ts'
@@ -93,6 +95,7 @@ let coverRefresh:Promise<void>|null=null,lastCoverSync:string|null=null,lastNete
 let updater:UpdateService|null=null
 let background:BackgroundPlayback|null=null
 let downloads:AudioDownloadService|null=null
+let neteaseSmokeContext:Parameters<typeof runP2Smoke>[5]
 let expectedURL = APP_URL
 const singleInstance=smoke||p2Live||app.requestSingleInstanceLock()
 if(!singleInstance)app.quit()
@@ -120,6 +123,7 @@ function currentState(): AppState {
 function updateTheme(): void {
   if (!window || window.isDestroyed()) return
   player?.accountChanged()
+  downloads?.accountChanged()
   syncNativeTheme()
   const state = currentState(), day = state.effectiveTheme === 'day'
   window.setBackgroundColor(day ? '#F2F0ED' : '#0B0C0E')
@@ -263,9 +267,12 @@ function registerIPC(target: BrowserWindow): void {
       return currentState()
     },
     [CHANNELS.neteaseConnect]: async (...args: unknown[]) => { if (args.length !== 1 || typeof args[0] !== 'string') throw new Error('INVALID_REQUEST'); await account!.connectNetease(args[0]); return currentState() },
+    [CHANNELS.startNeteaseLogin]: async (...args: unknown[]) => { if (args.length) throw new Error('INVALID_REQUEST'); await account!.startNeteaseLogin(); return currentState() },
+    [CHANNELS.cancelNeteaseLogin]: (...args: unknown[]) => { if (args.length) throw new Error('INVALID_REQUEST'); account!.cancelNeteaseLogin(); return currentState() },
+    [CHANNELS.refreshNeteaseVip]: async (...args: unknown[]) => { if (args.length) throw new Error('INVALID_REQUEST'); await account!.refreshNeteaseVip(); return currentState() },
     [CHANNELS.neteaseRefresh]: async (...args: unknown[]) => { if (args.length) throw new Error('INVALID_REQUEST'); await account!.refreshNetease(); return currentState() },
     [CHANNELS.neteaseCancel]: (...args: unknown[]) => { if (args.length) throw new Error('INVALID_REQUEST'); account!.cancelNeteaseSync(); return currentState() },
-    [CHANNELS.neteaseLogout]: (...args: unknown[]) => { if (args.length) throw new Error('INVALID_REQUEST'); account!.logoutNetease(); return currentState() },
+    [CHANNELS.neteaseLogout]: async (...args: unknown[]) => { if (args.length) throw new Error('INVALID_REQUEST'); await account!.logoutNetease(); return currentState() },
     [CHANNELS.switchAccount]: (...args: unknown[]) => { if (args.length !== 1 || (args[0] !== 'kugou' && args[0] !== 'netease')) throw new Error('INVALID_REQUEST'); account!.switchAccount(args[0]); return currentState() },
     [CHANNELS.searchHistory]: (...args: unknown[]) => { if (args.length) throw new Error('INVALID_REQUEST'); return database!.getSearchHistory() },
     [CHANNELS.addSearchHistory]: (...args: unknown[]) => { if (args.length !== 1 || typeof args[0] !== 'string') throw new Error('INVALID_REQUEST'); return database!.addSearchHistory(args[0]) },
@@ -341,7 +348,7 @@ async function createWindow(): Promise<void> {
   else await target.loadURL(APP_URL)
   if (smoke) {
     target.showInactive()
-    try { if(p4Smoke)await runP4Smoke(target,database!,player!,phase,p4Scale);else if(p3RealAudio)await runRealAudio(target,database!,player!,audioCache!,mediaRegistry!);else if(p3Smoke)await runP3Smoke(target,database!,player!,audioCache!,mediaRegistry!,phase,background!);else if(p2Smoke)await runP2Smoke(target,database!,account!,vault!,phase);else if (p1Smoke) await runP1Smoke(target,database!,phase); background?.prepareQuit();target.close() }
+    try { if(p4Smoke)await runP4Smoke(target,database!,player!,phase,p4Scale);else if(p3RealAudio)await runRealAudio(target,database!,player!,audioCache!,mediaRegistry!);else if(p3Smoke)await runP3Smoke(target,database!,player!,audioCache!,mediaRegistry!,phase,background!);else if(p2Smoke)await runP2Smoke(target,database!,account!,vault!,phase,neteaseSmokeContext);else if (p1Smoke) await runP1Smoke(target,database!,phase); background?.prepareQuit();target.close() }
     catch (error) { console.error(JSON.stringify({ smokePassed: false, code: safeCode(error) })); app.exit(1) }
   } else target.show()
 }
@@ -362,8 +369,8 @@ app.whenReady().then(async () => {
   playbackSources=new PlaybackSources(database,music,adapter,audioCache)
   player=new PlayerController(database,playbackSources,mediaRegistry,value=>{downloads?.accountChanged();background?.refreshMenu(value);if(window&&!window.isDestroyed())window.webContents.send(CHANNELS.playerChanged,value)})
   downloads=new AudioDownloadService({
-    player:()=>player!.snapshot(),account:()=>database!.currentAccountKey(),adapter,cache:audioCache,http:new PublicHttpClient(p3Smoke?p3MockAudio(smokeRoot):liveFetch),
-    sources:playbackSources,kugouSnapshot:()=>player!.currentKugouSnapshot(),
+    player:()=>player!.snapshot(),account:()=>database!.currentAccountKey()+'|kg:'+(account?.kugouUid()??'')+':'+(account?.kugouPlatform()??'')+'|ne:'+(account?.neteaseUid()??''),adapter,cache:audioCache,http:new PublicHttpClient(p3Smoke?p3MockAudio(smokeRoot):liveFetch),
+    sources:playbackSources,kugouSnapshot:()=>player!.currentKugouSnapshot(),neteaseSnapshot:()=>player!.currentNeteaseSnapshot(),
     choosePath:async(filename,format)=>{
       if(p4Smoke){const directory=path.join(smokeRoot,'downloads');fs.mkdirSync(directory,{recursive:true});return path.join(directory,filename)}
       const result=await dialog.showSaveDialog(window!,{title:'保存歌曲',defaultPath:path.join(app.getPath('downloads'),filename),filters:[{name:format+' 音频',extensions:[format.toLowerCase()]}],properties:['showOverwriteConfirmation']})
@@ -394,12 +401,21 @@ app.whenReady().then(async () => {
   covers = new CollectionCoverCache(database,path.join(app.getPath('userData'),'covers'),sanitizeCover(500),http)
   trackMetadata = new TrackMetadataService(database,adapter,path.join(app.getPath('userData'),'track-artwork'),sanitizeCover(800),http)
   const protectionAvailable = await safeStorage.isAsyncEncryptionAvailable()
-  vault = new CredentialVault(path.join(app.getPath('userData'), 'private'), {
+  const credentialCodec:EncryptionCodec = {
     available: () => protectionAvailable,
     encrypt: value => safeStorage.encryptStringAsync(value),
     decrypt: async value => { const decoded = await safeStorage.decryptStringAsync(value); return { value: decoded.result, reencrypt: decoded.shouldReEncrypt } }
-  })
+  }
+  vault = new CredentialVault(path.join(app.getPath('userData'), 'private'), credentialCodec)
+  const neteaseVault = new CredentialVault(path.join(app.getPath('userData'), 'private'), credentialCodec, 'netease-credentials.bin')
   account=new AccountController(database,vault,p4Smoke?new P4Transport(smokeRoot):p2Smoke?new P2SmokeTransport(smokeRoot):new KugouHttpTransport(),updateTheme,p2Smoke?{firstPollMs:30,pollMs:100}:undefined,adapter)
+  account.setDiagnosticLogger(event=>log?.event('source_fallback',event))
+  playbackSources.setDiagnosticLogger(event=>log?.event('source_fallback',event))
+  const neteaseTransport=p2Smoke?new NeteaseSmokeTransport():new NeteaseHttpTransport()
+  account.setNeteaseServices(neteaseVault,neteaseTransport)
+  if(neteaseTransport instanceof NeteaseSmokeTransport)neteaseSmokeContext={vault:neteaseVault,transport:neteaseTransport}
+  const neteaseResolver={hasSession:()=>account!.hasNeteaseSession(),uid:()=>account!.neteaseUid(),search:(query:string,page:number,pageSize:number,signal?:AbortSignal)=>account!.searchNetease(query,page,pageSize,signal),resolve:(meta:{songId:string;catalogDurationMs:number|null},level:import('../shared/audio-quality.ts').NeteaseLevel,signal?:AbortSignal)=>account!.resolveNeteaseSong(meta,level,signal)}
+  music.setNeteaseResolver(neteaseResolver);playbackSources.setNeteaseResolver(neteaseResolver)
   music.setKugouSessionChecker(()=>({active:account!.hasKugouSession(),platform:account!.kugouPlatform()}))
   playbackSources.setKugouResolver({
     hasSession:()=>account!.hasKugouSession(),
@@ -407,6 +423,7 @@ app.whenReady().then(async () => {
     resolve:(meta,param,signal)=>account!.resolveKugouAudio(meta,param,signal)
   })
   trackMetadata.setKugouSnapshotProvider(()=>player!.currentKugouSnapshot())
+  trackMetadata.setNeteaseSnapshotProvider(()=>player!.currentNeteaseSnapshot())
   if(p2Live)database.setPreferences({currentPage:'settings'})
   log.event('startup', { schemaVersion: database.schemaVersion(), protectionAvailable })
   session.defaultSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false))

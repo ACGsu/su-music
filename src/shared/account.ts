@@ -27,6 +27,18 @@ export interface KugouVipState {
   message: string | null
   products?: KugouVipProduct[]
 }
+export interface AccountVipBadge { kind: 'restricted' | 'pending' | 'vip'; label: string; title: string }
+export function kugouVipBadge(vip: KugouVipState | null, platform: KugouPlatform | null): AccountVipBadge | null {
+  if (!vip) return null
+  if (vip.isVip) {
+    const hint = platform === 'standard' ? '（当前标准版登录，概念版权益不代表标准版播放权限）' : ''
+    return { kind: 'vip', label: 'VIP', title: `${vip.vipTypeLabel || '概念版 VIP'} · 到期 ${vip.expireAt || '未知'}${hint}` }
+  }
+  if (vip.claimedToday === true || vip.claimPhase === 'claimed' || vip.claimPhase === 'already_claimed') return { kind: 'pending', label: 'VIP 已领', title: '今日领取已确认，权益状态可在账号页刷新' }
+  if (vip.claimPhase === 'risk_blocked') return { kind: 'restricted', label: 'VIP 受限', title: '每日 VIP 领取受限，点击前往账号与设置查看' }
+  if (platform === 'concept' && vip.claimedToday === false) return { kind: 'pending', label: 'VIP 待领', title: '概念版每日 VIP 待领取，点击前往账号页' }
+  return null
+}
 
 export interface AccountInfo { id: string; nickname: string | null }
 export interface NeteaseAccountInfo { uid: string; nickname: string | null }
@@ -44,10 +56,26 @@ export interface NeteaseSyncState {
 }
 
 export interface NeteaseAccountState {
+  authMode: 'qr' | 'uid' | 'none'
+  phase: LoginPhase
+  hasStoredSession: boolean
+  qrImage: string | null
+  qrDeadline: number | null
+  qrPolling: boolean
+  qrChecks: number
+  vip: NeteaseVipState | null
   connected: boolean
   account: NeteaseAccountInfo | null
   cachedAccount: NeteaseAccountInfo | null
   sync: NeteaseSyncState
+  message: string | null
+}
+export interface NeteaseVipState {
+  status: 'idle' | 'loading' | 'loaded' | 'error'
+  isVip: boolean
+  label: string | null
+  expireAt: string | null
+  lastCheckedAt: string | null
   message: string | null
 }
 
@@ -110,6 +138,7 @@ export interface AccountLibrary {
 }
 
 export interface NeteaseCollection {
+  preserveTracks?: boolean
   sourceKey: string
   name: string
   kind: Exclude<CollectionKind, 'shared'>
@@ -123,6 +152,7 @@ export interface NeteaseCollection {
 }
 
 export interface NeteaseLibrary {
+  syncScope?: 'authenticated' | 'public_uid'
   owner: NeteaseAccountInfo
   at: string
   collections: NeteaseCollection[]

@@ -4,6 +4,7 @@ import { validateAudioQuality } from './audio-quality.ts'
 export interface DownloadRequest { currentId: string; quality: AudioQuality }
 export type DownloadPhase = 'preparing' | 'ready' | 'saving' | 'downloading' | 'completed' | 'cancelled' | 'error'
 export interface DownloadState {
+  source?: string
   id: string; phase: DownloadPhase; title: string; artist: string | null
   requestedQuality: AudioQuality; actualQuality: AudioQuality | null; actualQualityText: string
   format: string | null; local: boolean; requiresConfirmation: boolean

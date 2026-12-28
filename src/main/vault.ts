@@ -10,8 +10,9 @@ export class CredentialVault {
   private codec: EncryptionCodec
   private pending: Promise<void> = Promise.resolve()
   readonly filename: string
-  constructor(directory: string, codec: EncryptionCodec) {
-    this.filename = path.join(path.resolve(directory), 'credentials.bin')
+  constructor(directory: string, codec: EncryptionCodec, filename = 'credentials.bin') {
+    if (!/^[a-z0-9-]+\.bin$/i.test(filename)) throw new Error('INVALID_CREDENTIAL_FILENAME')
+    this.filename = path.join(path.resolve(directory), filename)
     this.codec = codec
   }
   available(): boolean { return this.codec.available() }
@@ -27,12 +28,21 @@ export class CredentialVault {
     try { fs.writeFileSync(temporary, encrypted, { flag: 'wx', mode: 0o600 }); fs.renameSync(temporary, this.filename) }
     finally { fs.rmSync(temporary, { force: true }) }
   }
-  async save(value: unknown): Promise<void> {
+  async save(value: unknown, canCommit: () => boolean = () => true, committed?: () => void): Promise<void> {
     const encoded = JSON.stringify(value)
     if (typeof encoded !== 'string') throw new Error('INVALID_CREDENTIAL_PAYLOAD')
     await this.enqueue(async () => {
       if (!this.available()) throw new Error('CREDENTIAL_PROTECTION_UNAVAILABLE')
-      this.write(await this.codec.encrypt(encoded))
+      const encrypted = await this.codec.encrypt(encoded)
+      // No asynchronous boundary between the last generation check and rename.
+      if (!canCommit()) throw new Error('CREDENTIAL_SAVE_CANCELLED')
+      const previous = committed && fs.existsSync(this.filename) ? fs.readFileSync(this.filename) : null
+      let written = false
+      try { this.write(encrypted); written = true; committed?.() }
+      catch (error) {
+        if (written && committed) { if (previous) this.write(previous); else fs.rmSync(this.filename, { force: true }) }
+        throw error
+      }
     })
   }
   read<T>(): Promise<T | null> {

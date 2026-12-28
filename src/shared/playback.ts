@@ -12,7 +12,7 @@ export interface PlaybackNow {
   reference:TrackReference|null;original:Track|null;collectionName:string|null;candidate:SourceCandidate|null;localId:string|null
   binding:'same'|'alternative'|'local'|'direct';source:string;localStamp?:string
   format:string|null;returnedBitrateKbps:number|null;verifiedBitrateKbps:number|null;qualityCode:number|null;fromCache:boolean
-  sourceKind?:'kugou'|'gd'|'local';downloadable?:boolean;catalogDurationMs?:number|null
+  sourceKind?:'netease'|'kugou'|'gd'|'local';sourceIdentityKey?:string;downloadable?:boolean;catalogDurationMs?:number|null
 }
 export type PlayerPhase='idle'|'resolving'|'loading'|'playing'|'paused'|'waiting_retry'|'needs_review'|'error'|'ended'
 export interface PlayerState {
@@ -44,6 +44,7 @@ export type PlayerCommand =
   {type:'quality';currentId:string;quality:AudioQuality}|
   {type:'queue_remove';id:string}|{type:'queue_move';id:string;index:number}|
   {type:'choose';reference:TrackReference;candidate:CandidateId;persistence:'once'|'remember'}|
+  {type:'choose_kugou';reference:TrackReference;id:string;persistence:'once'|'remember'}|
   {type:'restore_original';reference:TrackReference}|{type:'link_local';reference:TrackReference;localId:string}|{type:'retry'}
 
 function plain(input:unknown,keys:string[]):Record<string,unknown>{
@@ -62,7 +63,7 @@ export function validatePlaybackTarget(input:unknown):PlaybackTarget{
 }
 export function validatePlayerCommand(input:unknown):PlayerCommand{
   const all=plain(input,['type','target','collectionId','position','placement','action','positionMs','mode','id','index','reference','references','candidate','persistence','localId','skipUnavailable','currentId','quality'])
-  const keys:Record<string,string[]>={play:['type','target'],play_collection:['type','collectionId','position'],play_references:['type','references'],enqueue:['type','target','placement'],control:['type','action'],seek:['type','positionMs'],mode:['type','mode'],quality:['type','currentId','quality'],queue_jump:['type','id'],queue_remove:['type','id'],queue_move:['type','id','index'],choose:['type','reference','candidate','persistence'],restore_original:['type','reference'],link_local:['type','reference','localId'],retry:['type']}
+  const keys:Record<string,string[]>={play:['type','target'],play_collection:['type','collectionId','position'],play_references:['type','references'],enqueue:['type','target','placement'],control:['type','action'],seek:['type','positionMs'],mode:['type','mode'],quality:['type','currentId','quality'],queue_jump:['type','id'],queue_remove:['type','id'],queue_move:['type','id','index'],choose:['type','reference','candidate','persistence'],choose_kugou:['type','reference','id','persistence'],restore_original:['type','reference'],link_local:['type','reference','localId'],retry:['type']}
   const type=String(all.type)
   const extra=type==='play_collection'&&Object.hasOwn(all,'skipUnavailable')?1
     :type==='play_references'?(Object.hasOwn(all,'skipUnavailable')?1:0)+(Object.hasOwn(all,'index')?1:0):0
@@ -85,6 +86,7 @@ export function validatePlayerCommand(input:unknown):PlayerCommand{
     case'queue_jump':case'queue_remove':return{type,id:id(all.id)}
     case'queue_move':if(typeof all.index!=='number'||!Number.isSafeInteger(all.index)||all.index<0||all.index>20000)break;return{type,id:id(all.id),index:all.index}
     case'choose':if(all.persistence!=='once'&&all.persistence!=='remember')break;return{type,reference:validateTrackReference(all.reference),candidate:validateCandidateId(all.candidate),persistence:all.persistence}
+    case'choose_kugou':if((all.persistence!=='once'&&all.persistence!=='remember')||typeof all.id!=='string'||!/^kgs_[a-f0-9]{16}$/.test(all.id))break;return{type,reference:validateTrackReference(all.reference),id:all.id,persistence:all.persistence}
     case'restore_original':return{type,reference:validateTrackReference(all.reference)}
     case'link_local':return{type,reference:validateTrackReference(all.reference),localId:id(all.localId)}
     case'retry':return{type}

@@ -23,6 +23,7 @@ private/
 *.sqlite-wal
 *.sqlite-shm
 credentials.bin
+netease-credentials.bin
 *.audio
 *.part
 

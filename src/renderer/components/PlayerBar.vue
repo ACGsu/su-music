@@ -18,6 +18,7 @@ watch(()=>props.player?.positionMs,value=>{if(!dragging.value)seek.value=value??
 watch(()=>props.player?.currentId,()=>{dragging.value=false;seek.value=props.player?.positionMs??0;qualityOpen.value=false})
 const seekPercent=computed(()=>length.value>0?Math.max(0,Math.min(100,seek.value/length.value*100)):0)
 const title=computed(()=>props.player?.now?.title??props.player?.queue.find(item=>item.id===props.player?.currentId)?.title??'未选择歌曲')
+const sourceLabel=computed(()=>props.player?.now?.source??'')
 const subtitle=computed(()=>[props.player?.now?.artist??phaseText(props.player?.phase),props.player?.now&&props.player.now.binding!=='direct'?bindingText(props.player.now):null].filter(Boolean).join(' · '))
 const modes:PlaybackMode[]=['sequence','shuffle','repeat_one'],modeNames={sequence:'顺序播放',shuffle:'随机播放',repeat_one:'单曲循环'}
 const local=computed(()=>Boolean(props.player?.now?.localId||props.player?.queue.find(item=>item.id===props.player?.currentId)?.target.kind==='local'))
@@ -37,7 +38,7 @@ function volumeKey(event:KeyboardEvent):void{
   <footer class="player">
     <div class="player-track">
       <button class="player-cover icon-button" aria-label="打开正在播放" data-now @click="emit('now')"><TrackArtwork :url="artworkUrl" /></button>
-      <div><p class="player-title" :title="title" data-player-title>{{ title }}</p><p class="player-subtitle" :title="subtitle">{{ subtitle }}</p></div>
+      <div><p class="player-title" :title="title" data-player-title>{{ title }}</p><p class="player-subtitle" :title="[sourceLabel,subtitle].filter(Boolean).join(' · ')"><span v-if="sourceLabel" class="player-source-tag" data-player-source>{{ sourceLabel }}</span>{{ subtitle }}</p></div>
     </div>
     <div class="player-center">
       <div class="transport">

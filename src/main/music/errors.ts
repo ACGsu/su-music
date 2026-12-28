@@ -1,4 +1,5 @@
 const MESSAGES: Record<string, string> = {
+  SOURCE_CANCELLED: '操作已取消。',
   SOURCE_TIMEOUT: '音源资源服务请求超时，请稍后重试。', SOURCE_NETWORK_ERROR: '音源资源服务暂时无法连接，请稍后重试。',
   SOURCE_HTTP_ERROR: '音源资源服务出错，暂时未能完成请求。', SOURCE_RESPONSE_INVALID: '音源资源服务返回的资料不完整，请稍后重试。',
   SOURCE_RATE_LIMITED: '音源资源服务请求频率已达上限，请稍后重试。', SOURCE_BODY_TOO_LARGE: '音源资源服务返回资料超过本次读取范围。',

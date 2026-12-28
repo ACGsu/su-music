@@ -16,6 +16,7 @@ import { candidateTrack, reconcileCatalogPositions } from './music/catalog.ts'
 import { extractKugouCover } from './account/library.ts'
 import type { KugouAudioMeta } from './account/protocol.ts'
 import type { ArtworkSource } from './music/metadata.ts'
+import type { NeteaseLevel } from '../shared/audio-quality.ts'
 
 export interface InternalKugouSnapshot {
   kind: 'kugou'
@@ -24,6 +25,24 @@ export interface InternalKugouSnapshot {
   albumAudioId: string
   catalogDurationMs: number | null
   platform: 'standard' | 'concept' | null
+}
+export interface InternalNeteaseSnapshot {
+  kind: 'netease'; songId: string; title: string; artist: string | null; album: string | null; version: string | null
+  catalogDurationMs: number | null; level: NeteaseLevel | null
+}
+export interface InternalBinding {
+  slot: 'original' | 'alternative' | 'local'; target: PlaybackTarget; candidate?: SourceCandidate; selected: boolean
+  kugouSnapshot?: InternalKugouSnapshot
+  display?: { title: string; artist: string | null; album: string | null; durationMs: number | null }
+}
+export function parseInternalNeteaseSnapshot(value: unknown): InternalNeteaseSnapshot | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null
+  const row = value as Record<string, unknown>
+  if (row.kind !== 'netease' || typeof row.songId !== 'string' || !/^[1-9]\d{0,17}$/.test(row.songId) || typeof row.title !== 'string' || !row.title || row.title.length > 2000) return null
+  if (['artist', 'album', 'version'].some(key => row[key] !== null && (typeof row[key] !== 'string' || String(row[key]).length > 2000))) return null
+  if (row.catalogDurationMs !== null && (typeof row.catalogDurationMs !== 'number' || !Number.isFinite(row.catalogDurationMs) || row.catalogDurationMs <= 0 || row.catalogDurationMs > 86400000)) return null
+  if (row.level !== null && !['standard', 'higher', 'exhigh', 'lossless', 'hires'].includes(String(row.level))) return null
+  return { kind: 'netease', songId: row.songId, title: row.title, artist: row.artist as string | null, album: row.album as string | null, version: row.version as string | null, catalogDurationMs: row.catalogDurationMs as number | null, level: row.level as NeteaseLevel | null }
 }
 
 export const SCHEMA_VERSION = 8
@@ -191,6 +210,18 @@ export class MusicDatabase {
       this.setSetting('last-sync-at', cached ? this.getSetting<string|null>('last-sync:ne:'+cached.uid, null) : null)
     }
   }
+  confirmNeteaseAccount(account:NeteaseAccountInfo,select=true,mode:'qr'|'uid'='qr'):string|null{
+    this.db.exec('SAVEPOINT netease_account')
+    try{
+      if(select)this.selectNeteaseAccount(account);else this.setSetting('cached-netease-account',account)
+      this.setSetting('netease-auth-mode',mode)
+      // Older readers treat this flag as permission to replace a public UID library.
+      this.setSetting('netease-connected',mode==='uid'&&!this.getSetting<boolean>('netease-official-library:'+account.uid,false))
+      const last=this.getSetting<unknown>('last-sync:ne:'+account.uid,null)
+      this.db.exec('RELEASE netease_account')
+      return typeof last==='string'?last:null
+    }catch(error){this.db.exec('ROLLBACK TO netease_account');this.db.exec('RELEASE netease_account');throw error}
+  }
   getCollections(accountKey = this.currentAccountKey()): Collection[] {
     const isSharedActive = (accountKey.startsWith('kg:') || accountKey.startsWith('ne:')) ? 1 : 0
     return this.db.prepare(`SELECT c.*, COUNT(t.position) AS position_count FROM collections c
@@ -213,8 +244,18 @@ export class MusicDatabase {
   }
   originalPlaybackKey(reference:TrackReference):string|undefined{
     const original=this.getOriginal(reference),collection=this.getCollections().find(item=>item.id===reference.collectionId)
+    if(collection?.provider==='netease'&&original?.hash&&/^ne:[1-9]\d{0,17}$/.test(original.hash))return 'netease:'+original.hash.slice(3)
     if(collection?.provider!=='kugou'||!original?.hash||!/^[a-f0-9]{32}$/i.test(original.hash))return undefined
     return 'kugou:'+original.hash.toLowerCase()
+  }
+  getOriginalNeteaseSnapshot(reference: TrackReference): InternalNeteaseSnapshot | null {
+    const original = this.getOriginal(reference), collection = this.getCollection(reference.collectionId)?.collection
+    if (!original || collection?.provider !== 'netease') return null
+    const key = this.originalPlaybackKey(reference)
+    const source = this.getTrackArtworkSource(reference)
+    const songId = key?.startsWith('netease:') ? key.slice(8) : source?.candidate?.trackId
+    if (!songId || !/^[1-9]\d{0,17}$/.test(songId)) return null
+    return { kind: 'netease', songId, title: original.title ?? original.filename ?? '标题待补充', artist: original.artist, album: original.album, version: original.version, catalogDurationMs: original.durationMs, level: null }
   }
   getOriginalKugouMeta(reference:TrackReference,accountKey=this.currentAccountKey()):KugouAudioMeta|null{
     const isSharedActive=(accountKey.startsWith('kg:')||accountKey.startsWith('ne:'))?1:0
@@ -246,8 +287,10 @@ export class MusicDatabase {
       if(binding)try{target=validatePlaybackTarget(JSON.parse(binding.value).target)}catch{}
       const candidate=target?.kind==='candidate'?candidateKey(target.candidate):!binding?saved.match?.automaticCandidate:null
       const matches=Boolean(
+        identity.originalKey&&binding?.selected&&target?.kind==='kugou_search'&&(()=>{try{const snap=this.parseInternalKugouSnapshot(JSON.parse(binding.value).kugouSnapshot);return snap&&identity.originalKey==='kugou:'+snap.hash}catch{return false}})()||
         identity.local&&target?.kind==='local'&&target.localId===identity.local.id||
         identity.candidateKey&&candidate===identity.candidateKey||
+        identity.originalKey&&!binding?.selected&&collection.provider==='netease'&&saved.original.hash&&/^ne:[1-9]\d{0,17}$/.test(saved.original.hash)&&identity.originalKey==='netease:'+saved.original.hash.slice(3)||
         identity.originalKey&&!binding?.selected&&collection.provider==='kugou'&&saved.original.hash&&
           /^[a-f0-9]{32}$/i.test(saved.original.hash)&&'kugou:'+saved.original.hash.toLowerCase()===identity.originalKey
       )
@@ -269,6 +312,7 @@ export class MusicDatabase {
     const original = this.getOriginal(reference)
     if (!original) return null
     const binding = this.getBinding(reference)
+    if (binding?.target.kind === 'kugou_search' && binding.kugouSnapshot) return { identity: 'kugou:' + binding.kugouSnapshot.hash, coverUrl: null, candidate: null, hash: binding.kugouSnapshot.hash }
     if (binding?.target.kind === 'local') return { identity: 'local:' + binding.target.localId, coverUrl: null, candidate: null, hash: null }
     const row = this.db.prepare('SELECT t.raw_json,c.provider FROM collection_tracks t JOIN collections c ON c.id=t.collection_id WHERE t.collection_id=? AND t.position=?').get(reference.collectionId, reference.position)!
     let raw: Record<string, unknown> = {}
@@ -299,7 +343,9 @@ export class MusicDatabase {
     const original=originalFromRow(row),signature=signatureOf(original),reference={collectionId:String(row.collection_id),position:original.position}
     const binding=this.bindingFor(reference,signature)
     let track=publicTrack({position:original.position,title:original.title,filename:original.filename,artist:original.artist,album:original.album,durationMs:original.durationMs,version:original.version}),ready=false,choice:Track['playbackChoice'],issue=row.playback_reason==null?null:String(row.playback_reason)
-    if(binding?.target.kind==='candidate'){
+    if(binding?.target.kind==='kugou_search'&&binding.kugouSnapshot&&binding.display){
+      track={position:original.position,title:binding.display.title,filename:null,artist:binding.display.artist,album:binding.display.album,durationMs:binding.display.durationMs,version:null};ready=true;choice='selected'
+    }else if(binding?.target.kind==='candidate'){
       const candidate=binding.candidate??this.getSourceCache<SourceCandidate>('candidate',binding.target.candidate.providerId+':'+binding.target.candidate.sourceId+':'+binding.target.candidate.trackId)
       if(candidate){ready=true;choice=binding.selected?'selected':'matched';if(binding.selected)track=candidateTrack(candidate,original.position)}
     }else if(binding?.target.kind==='local'){
@@ -508,7 +554,7 @@ export class MusicDatabase {
     const accountKey = 'ne:' + library.owner.uid
     if (!library.directoryVerified || library.rawDirectoryCount !== library.collections.length || !Array.isArray(library.collections)) throw new Error('INCOMPLETE_ACCOUNT_LIBRARY')
     const old = this.db.prepare("SELECT id,source_key FROM collections WHERE account_key=? AND kind<>'shared'").all(accountKey)
-    if (old.length && !library.collections.length) throw new Error('EMPTY_ACCOUNT_LIBRARY')
+    if (old.length && !library.collections.length && library.syncScope !== 'public_uid') throw new Error('EMPTY_ACCOUNT_LIBRARY')
     const oldKeys = new Set(old.map(row => String(row.source_key))), newKeys = new Set(library.collections.map(row => row.sourceKey))
     if (newKeys.size !== library.collections.length) throw new Error('DUPLICATE_ACCOUNT_COLLECTION')
     const changes: CatalogChange[] = []
@@ -522,6 +568,7 @@ export class MusicDatabase {
           this.insertCollection({ id, name: collection.name, kind: collection.kind, provider: 'netease', accountKey, sourceKey: collection.sourceKey, subtype: collection.subtype ?? undefined, order: collection.order, coverUrl: collection.coverUrl })
         }
         this.db.prepare('UPDATE collections SET name=?,kind=?,subtype=?,directory_order=?,cover_url=? WHERE id=?').run(collection.name, collection.kind, collection.subtype, collection.order, collection.coverUrl ?? null, id)
+        if (collection.preserveTracks) continue
         const neteaseTracks = collection.tracks.map(t => ({
           ...t,
           hash: 'ne:' + t.songId
@@ -558,7 +605,7 @@ export class MusicDatabase {
           }
         }
       }
-      for (const row of old) if (!newKeys.has(String(row.source_key))) {
+      for (const row of old) if (library.syncScope !== 'public_uid' && !newKeys.has(String(row.source_key))) {
         this.db.prepare('DELETE FROM collections WHERE id=?').run(String(row.id))
         changes.push({ collectionId: String(row.id), positions: new Map() })
       }
@@ -569,6 +616,7 @@ export class MusicDatabase {
       }
       this.setSetting('last-sync-at', library.at)
       this.setSetting('last-sync:ne:' + library.owner.uid, library.at)
+      if(library.syncScope==='authenticated')this.setSetting('netease-official-library:'+library.owner.uid,true)
       this.db.exec('COMMIT')
     } catch (error) {
       this.db.exec('ROLLBACK')
@@ -577,8 +625,8 @@ export class MusicDatabase {
     this.notifyCatalog(changes)
     return {
       added: [...newKeys].filter(key => !oldKeys.has(key)).length,
-      removed: [...oldKeys].filter(key => !newKeys.has(key)).length,
-      positionCount: library.collections.reduce((sum, row) => sum + row.tracks.length, 0)
+      removed: library.syncScope === 'public_uid' ? 0 : [...oldKeys].filter(key => !newKeys.has(key)).length,
+      positionCount: Number(this.db.prepare('SELECT COUNT(*) AS n FROM collection_tracks t JOIN collections c ON c.id=t.collection_id WHERE c.account_key=? AND c.provider=\'netease\'').get(accountKey)?.n ?? 0)
     }
   }
   getNeteasePlaylistCache(id: string, updateTime: number | null, trackCount: number): (Track & { songId: string; raw: unknown })[] | null {
@@ -613,7 +661,7 @@ export class MusicDatabase {
     return []
   }
   originalSignature(reference:TrackReference):string|null{const original=this.getOriginal(reference);return original?createHash('sha256').update(JSON.stringify(original)).digest('hex'):null}
-  saveBinding(reference:TrackReference,slot:'original'|'alternative'|'local',value:{target:PlaybackTarget;candidate?:SourceCandidate},selected=true):void{
+  saveBinding(reference:TrackReference,slot:'original'|'alternative'|'local',value:{target:PlaybackTarget;candidate?:SourceCandidate;kugouSnapshot?:InternalKugouSnapshot;display?:InternalBinding['display']},selected=true):void{
     const signature=this.originalSignature(reference);if(!signature)throw new Error('TRACK_NOT_FOUND')
     this.db.exec('BEGIN IMMEDIATE')
     try{
@@ -622,15 +670,24 @@ export class MusicDatabase {
     this.clearIssue(reference);this.db.exec('COMMIT')
     }catch(error){this.db.exec('ROLLBACK');throw error}
   }
-  getBinding(reference:TrackReference):{slot:'original'|'alternative'|'local';target:PlaybackTarget;candidate?:SourceCandidate;selected:boolean}|null{
+  getBinding(reference:TrackReference):InternalBinding|null{
     const signature=this.originalSignature(reference);if(!signature)return null
     return this.bindingFor(reference,signature)
   }
-  private bindingFor(reference:TrackReference,signature:string):{slot:'original'|'alternative'|'local';target:PlaybackTarget;candidate?:SourceCandidate;selected:boolean}|null{
+  private bindingFor(reference:TrackReference,signature:string):InternalBinding|null{
     const choice=this.db.prepare('SELECT slot FROM p3_choice WHERE collection_id=? AND position=?').get(reference.collectionId,reference.position)
     const row=this.db.prepare('SELECT slot,value_json,chosen_by_user FROM p3_bindings WHERE collection_id=? AND position=? AND slot=? AND original_signature=?').get(reference.collectionId,reference.position,String(choice?.slot??'original'),signature)
     if(!row)return null
-    try{return{slot:String(row.slot) as 'original'|'alternative'|'local',...JSON.parse(String(row.value_json)),selected:row.chosen_by_user===1}}catch{return null}
+    try{
+      const value=JSON.parse(String(row.value_json))
+      if(value.target?.kind==='kugou_search'){
+        const snapshot=this.parseInternalKugouSnapshot(value.kugouSnapshot),display=value.display
+        const target=validatePlaybackTarget(value.target)
+        if(!snapshot||!display||typeof display.title!=='string'||!display.title||['artist','album'].some(key=>display[key]!==null&&typeof display[key]!=='string')||display.durationMs!==null&&(typeof display.durationMs!=='number'||!Number.isFinite(display.durationMs)))return null
+        return{slot:String(row.slot) as InternalBinding['slot'],target,kugouSnapshot:snapshot,display:{title:display.title,artist:display.artist,album:display.album,durationMs:display.durationMs},selected:row.chosen_by_user===1}
+      }
+      return{slot:String(row.slot) as InternalBinding['slot'],...value,selected:row.chosen_by_user===1}
+    }catch{return null}
   }
   restoreOriginal(reference:TrackReference):void{
     if(!this.getOriginal(reference))throw new Error('TRACK_NOT_FOUND')
@@ -670,23 +727,23 @@ export class MusicDatabase {
   private stripHistoryEntry(raw:unknown):HistoryEntry|null{
     if(!raw||typeof raw!=='object'||Array.isArray(raw))return null
     const obj=raw as Record<string,unknown>
-    if(!('_kugouSnapshot' in obj))return obj as unknown as HistoryEntry
-    const {_kugouSnapshot:_ignored,...publicEntry}=obj
+    const {_kugouSnapshot:_ignored,_neteaseSnapshot:_netease,...publicEntry}=obj
     return publicEntry as unknown as HistoryEntry
   }
-  addHistory(entry:HistoryEntry,accountKey=this.currentAccountKey(),kugouSnapshot?:InternalKugouSnapshot|null):void{
+  addHistory(entry:HistoryEntry,accountKey=this.currentAccountKey(),kugouSnapshot?:InternalKugouSnapshot|null,neteaseSnapshot?:InternalNeteaseSnapshot|null):void{
     let snapshot:InternalKugouSnapshot|null=kugouSnapshot??null
-    if(kugouSnapshot===undefined){
+    let netease:InternalNeteaseSnapshot|null=neteaseSnapshot??null
+    if(kugouSnapshot===undefined||neteaseSnapshot===undefined){
       const existing=this.db.prepare('SELECT value_json FROM p3_history WHERE id=? AND account_key=?').get(entry.id,accountKey)
-      if(existing)try{snapshot=this.parseInternalKugouSnapshot((JSON.parse(String(existing.value_json)) as Record<string,unknown>)._kugouSnapshot)}catch{}
+      if(existing)try{const raw=JSON.parse(String(existing.value_json));if(kugouSnapshot===undefined)snapshot=this.parseInternalKugouSnapshot(raw._kugouSnapshot);if(neteaseSnapshot===undefined)netease=parseInternalNeteaseSnapshot(raw._neteaseSnapshot)}catch{}
     }
-    const stored=snapshot?{...entry,_kugouSnapshot:snapshot}:entry
+    const stored={...entry,...(snapshot?{_kugouSnapshot:snapshot}:{}),...(netease?{_neteaseSnapshot:netease}:{})}
     this.db.prepare('INSERT INTO p3_history(id,at,account_key,value_json) VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET value_json=excluded.value_json').run(entry.id,entry.at,accountKey,JSON.stringify(stored))
     this.db.prepare('DELETE FROM p3_history WHERE id IN (SELECT id FROM p3_history WHERE account_key=? ORDER BY at DESC LIMIT -1 OFFSET 1000)').run(accountKey)
   }
   getHistory():HistoryEntry[]{return this.db.prepare('SELECT value_json FROM p3_history WHERE account_key=? ORDER BY at DESC LIMIT 200').all(this.currentAccountKey()).flatMap(row=>{try{const entry=this.stripHistoryEntry(JSON.parse(String(row.value_json)));return entry?[entry]:[]}catch{return[]}})}
   getAccountHistory(accountKey=this.currentAccountKey(),limit=1000):HistoryEntry[]{return this.db.prepare('SELECT value_json FROM p3_history WHERE account_key=? ORDER BY at DESC LIMIT ?').all(accountKey,Math.max(1,Math.min(1000,Math.floor(limit)))).flatMap(row=>{try{const entry=this.stripHistoryEntry(JSON.parse(String(row.value_json)));return entry?[entry]:[]}catch{return[]}})}
-  getInternalHistoryEntry(id:string,accountKey=this.currentAccountKey()):{entry:HistoryEntry;kugouSnapshot:InternalKugouSnapshot|null}|null{
+  getInternalHistoryEntry(id:string,accountKey=this.currentAccountKey()):{entry:HistoryEntry;kugouSnapshot:InternalKugouSnapshot|null;neteaseSnapshot:InternalNeteaseSnapshot|null}|null{
     const row=this.db.prepare('SELECT value_json FROM p3_history WHERE id=? AND account_key=?').get(id,accountKey)
     if(!row)return null
     try{
@@ -694,7 +751,8 @@ export class MusicDatabase {
       const entry=this.stripHistoryEntry(parsed)
       if(!entry)return null
       const kugouSnapshot=this.parseInternalKugouSnapshot((parsed as Record<string,unknown>)._kugouSnapshot)
-      return{entry,kugouSnapshot}
+      const neteaseSnapshot=parseInternalNeteaseSnapshot((parsed as Record<string,unknown>)._neteaseSnapshot)
+      return{entry,kugouSnapshot,neteaseSnapshot}
     }catch{return null}
   }
   getDailyCatalog(accountKey=this.currentAccountKey()):{collectionId:string;collectionName:string;collectionKind:CollectionKind;position:number;hash:string|null;title:string;artist:string|null;album:string|null;durationMs:number|null;playbackReady:boolean}[]{

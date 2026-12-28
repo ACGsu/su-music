@@ -13,12 +13,18 @@ export async function verifyDesktopSecurity(window: BrowserWindow, root: string)
     'getCollection','getNotices','getState','onStateChanged','setPreferences','importShare','searchOnline',
     'matchTrack','checkResource','startLogin','cancelLogin','logout','syncAccount','cancelSync','refreshKugouVip','claimDailyVip',
     'connectNetease','refreshNetease','cancelNeteaseSync','logoutNetease','switchAccount',
+    'startNeteaseLogin','cancelNeteaseLogin','refreshNeteaseVip',
     'getSearchHistory','addSearchHistory','removeSearchHistory','clearSearchHistory',
     'setPinned','getPlayer','playerCommand','reportMediaEvent','getPlaybackLibrary','locateCurrentTrack','getTrackArtwork','getCurrentTrackMetadata','getDailyRecommendations','refreshDailyRecommendations','importLocal','removeLocal',
     'clearHistory','playHistory','enqueueHistory','chooseCacheDirectory','resetCacheDirectory','clearAudioCache','setAudioCacheLimit','getDownload','prepareDownload','saveDownload','cancelDownload','onDownloadChanged','checkUpdate','applyUpdate','onPlayerChanged'
   ].sort())
   for (const command of [
     'window.suMusic.setPreferences({filename:"C:/outside-workspace",token:"synthetic"})',
+    'window.suMusic.startNeteaseLogin({url:"https://127.0.0.1/private"})',
+    'window.suMusic.cancelNeteaseLogin({token:"extra"})',
+    'window.suMusic.refreshNeteaseVip({cookie:"extra"})',
+    'window.suMusic.playerCommand({type:"choose_kugou",reference:{collectionId:"one",position:1},id:"0123456789abcdef0123456789abcdef",persistence:"remember"})',
+    'window.suMusic.searchOnline({query:"x",source:"invalid"})',
     'window.suMusic.matchTrack({collectionId:"one",position:1,token:"extra"})',
     'window.suMusic.checkResource({providerId:"gd",sourceId:"kugou",trackId:"100"})',
     'window.suMusic.playerCommand({type:"play",target:{kind:"file",filename:"C:/private"}})',

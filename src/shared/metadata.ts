@@ -32,6 +32,7 @@ export function currentMetadataIdentity(player: PlayerState | null): string {
   const now = player.now
   return JSON.stringify([
     player.currentId,
+    now.sourceKind ?? null, now.sourceIdentityKey ?? null,
     now.candidate ? candidateKey(now.candidate) : null,
     now.localId, now.localStamp ?? null,
     now.reference?.collectionId ?? null, now.reference?.position ?? null,

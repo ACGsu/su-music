@@ -26,12 +26,15 @@ export interface MatchResult {
   automaticCandidate: string | null
   checkedAt: string
   fromCache: boolean
+  searchOrigin?: 'netease_official' | 'gd'
 }
+export type OnlineSearchSource = 'auto' | 'netease' | 'kugou' | 'gd'
 export interface OnlineSearchRequest {
   query: string
   page?: number
   pageSize?: number
   refresh?: boolean
+  source?: OnlineSearchSource
 }
 export interface KugouSearchItem {
   id: string
@@ -42,6 +45,7 @@ export interface KugouSearchItem {
   sourceKind: 'kugou'
 }
 export interface OnlineSearchResult {
+  searchOrigin?: 'netease_official' | 'gd' | 'kugou'
   query: string
   page: number
   pageSize: number
@@ -54,6 +58,7 @@ export interface OnlineSearchResult {
 }
 export interface LibrarySearchItem { reference: TrackReference; collectionName: string; collectionKind: string; track: Track }
 export interface ResourceCheck {
+  checkedSource?: 'netease_official' | 'gd'
   candidate: CandidateId
   status: 'readable' | 'unavailable' | 'unverified'
   checkedAt: string
@@ -94,9 +99,9 @@ export function validateQuery(input: unknown): string {
 }
 export function validateOnlineSearchRequest(input: unknown): Required<OnlineSearchRequest> {
   if (typeof input === 'string') {
-    return { query: validateQuery(input), page: 1, pageSize: 20, refresh: false }
+    return { query: validateQuery(input), page: 1, pageSize: 20, refresh: false, source: 'auto' }
   }
-  const value = object(input, ['query', 'page', 'pageSize', 'refresh'])
+  const value = object(input, ['query', 'page', 'pageSize', 'refresh', 'source'])
   const query = validateQuery(value.query)
   const page = value.page === undefined ? 1 : typeof value.page === 'number' && Number.isSafeInteger(value.page) && value.page >= 1 ? value.page : null
   if (page === null) throw new Error('INVALID_REQUEST')
@@ -104,7 +109,9 @@ export function validateOnlineSearchRequest(input: unknown): Required<OnlineSear
   if (pageSize === null) throw new Error('INVALID_REQUEST')
   const refresh = value.refresh === undefined ? false : typeof value.refresh === 'boolean' ? value.refresh : null
   if (refresh === null) throw new Error('INVALID_REQUEST')
-  return { query, page, pageSize, refresh }
+  const source = value.source === undefined ? 'auto' : value.source === 'auto' || value.source === 'netease' || value.source === 'kugou' || value.source === 'gd' ? value.source : null
+  if (source === null) throw new Error('INVALID_REQUEST')
+  return { query, page, pageSize, refresh, source }
 }
 export function validateTrackReference(input: unknown): TrackReference {
   const value = object(input, ['collectionId', 'position'])
